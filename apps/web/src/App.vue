@@ -1,9 +1,9 @@
 ﻿<script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
-import { Wallet, TrendingDown, TrendingUp, Plus, Search, CalendarDays, Sparkles, ArrowUpRight, Coffee, Car, ShoppingBag, Utensils, MoreHorizontal } from 'lucide-vue-next'
+import { computed, onMounted, ref } from 'vue'
+import { Wallet, TrendingDown, TrendingUp, Plus, Search, CalendarDays, Sparkles, ArrowUpRight, Coffee, Car, ShoppingBag, Utensils, MoreHorizontal, Pencil, Trash2, LogOut } from 'lucide-vue-next'
 
 type LedgerEntry = {
-  id: number
+  id: string
   title: string
   category: string
   time: string
@@ -16,19 +16,26 @@ type LedgerEntry = {
 
 const monthLabel = new Intl.DateTimeFormat('zh-CN', { year: 'numeric', month: 'long' }).format(new Date())
 const iconMap = { utensils: Utensils, car: Car, coffee: Coffee, shopping: ShoppingBag, income: TrendingUp, other: MoreHorizontal }
-const STORAGE_KEY = 'memo-ledger.entries.v1'
+const API_BASE = import.meta.env.VITE_API_BASE_URL || '/api'
+const TOKEN_KEY = 'memo-ledger.auth-token.v1'
 const today = new Date()
-const sampleEntries: LedgerEntry[] = [
-  { id: 1, title: '午餐 · 兰州拉面', category: '餐饮美食', time: '今天 12:30', amountMinor: 2800, type: 'expense', iconKey: 'utensils', color: 'orange', occurredAt: today.toISOString() },
-  { id: 2, title: '地铁出行', category: '交通出行', time: '今天 08:42', amountMinor: 600, type: 'expense', iconKey: 'car', color: 'blue', occurredAt: today.toISOString() },
-  { id: 3, title: '星巴克咖啡', category: '餐饮美食', time: '昨天 15:20', amountMinor: 3200, type: 'expense', iconKey: 'coffee', color: 'green', occurredAt: new Date(today.getTime() - 86400000).toISOString() },
-  { id: 4, title: '超市日用品', category: '生活购物', time: '昨天 18:06', amountMinor: 8650, type: 'expense', iconKey: 'shopping', color: 'purple', occurredAt: new Date(today.getTime() - 86400000).toISOString() },
-  { id: 5, title: '工资收入', category: '工资收入', time: '本月 01 日', amountMinor: 1200000, type: 'income', iconKey: 'income', color: 'green', occurredAt: new Date(today.getFullYear(), today.getMonth(), 1).toISOString() },
-]
 const entries = ref<LedgerEntry[]>([])
+const token = ref(localStorage.getItem(TOKEN_KEY) || '')
+const userEmail = ref('')
+const authMode = ref<'login' | 'register'>('register')
+const authEmail = ref('')
+const authPassword = ref('')
+const authError = ref('')
+const authLoading = ref(false)
+const isAuthenticated = ref(false)
+const pageError = ref('')
+const saving = ref(false)
 const showAdd = ref(false)
 const note = ref('')
 const amount = ref('')
+const category = ref('其他支出')
+const entryType = ref<'expense' | 'income'>('expense')
+const editingId = ref<string | null>(null)
 const monthEntries = computed(() => entries.value.filter((item) => {
   const date = new Date(item.occurredAt)
   return date.getFullYear() === today.getFullYear() && date.getMonth() === today.getMonth()
@@ -42,33 +49,136 @@ function formatMoney(amountMinor: number) {
   return (amountMinor / 100).toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
 }
 
-onMounted(() => {
-  const saved = localStorage.getItem(STORAGE_KEY)
-  if (!saved) {
-    entries.value = sampleEntries
+async function apiRequest<T>(path: string, options: RequestInit = {}): Promise<T> {
+  const response = await fetch(`${API_BASE}${path}`, {
+    ...options,
+    headers: { 'Content-Type': 'application/json', ...(token.value ? { Authorization: `Bearer ${token.value}` } : {}), ...options.headers },
+  })
+  const result = await response.json().catch(() => ({})) as T & { message?: string }
+  if (!response.ok) throw new Error(result.message || `请求失败 (${response.status})`)
+  return result
+}
+
+async function loadEntries() {
+  const result = await apiRequest<{ entries: LedgerEntry[] }>('/entries')
+  entries.value = result.entries
+}
+
+async function submitAuth() {
+  authError.value = ''
+  authLoading.value = true
+  try {
+    const result = await apiRequest<{ token: string; user: { email: string } }>(`/auth/${authMode.value}`, {
+      method: 'POST', body: JSON.stringify({ email: authEmail.value, password: authPassword.value }),
+    })
+    token.value = result.token
+    localStorage.setItem(TOKEN_KEY, result.token)
+    userEmail.value = result.user.email
+    authPassword.value = ''
+    await loadEntries()
+    isAuthenticated.value = true
+  } catch (error) {
+    logout()
+    authError.value = error instanceof Error ? error.message : '登录失败，请稍后重试'
+  } finally {
+    authLoading.value = false
+  }
+}
+
+function logout() {
+  token.value = ''
+  userEmail.value = ''
+  isAuthenticated.value = false
+  entries.value = []
+  localStorage.removeItem(TOKEN_KEY)
+}
+
+function openCreate() {
+  editingId.value = null
+  note.value = ''
+  amount.value = ''
+  category.value = '其他支出'
+  entryType.value = 'expense'
+  pageError.value = ''
+  showAdd.value = true
+}
+
+function openEdit(item: LedgerEntry) {
+  editingId.value = item.id
+  note.value = item.title
+  amount.value = (item.amountMinor / 100).toFixed(2)
+  category.value = item.category
+  entryType.value = item.type
+  pageError.value = ''
+  showAdd.value = true
+}
+
+async function saveEntry() {
+  const value = Number(amount.value)
+  if (!Number.isFinite(value) || value <= 0 || !note.value.trim()) {
+    pageError.value = '请填写账单内容和有效金额'
     return
   }
+  saving.value = true
+  pageError.value = ''
   try {
-    const parsed: unknown = JSON.parse(saved)
-    entries.value = Array.isArray(parsed) ? parsed as LedgerEntry[] : sampleEntries
-  } catch {
-    entries.value = sampleEntries
+    const payload = { title: note.value.trim(), category: category.value.trim(), amountMinor: Math.round(value * 100), type: entryType.value }
+    if (editingId.value) {
+      await apiRequest(`/entries/${editingId.value}`, { method: 'PATCH', body: JSON.stringify(payload) })
+    } else {
+      await apiRequest('/entries', { method: 'POST', body: JSON.stringify(payload) })
+    }
+    await loadEntries()
+    showAdd.value = false
+  } catch (error) {
+    pageError.value = error instanceof Error ? error.message : '保存失败，请重试'
+  } finally {
+    saving.value = false
+  }
+}
+
+async function deleteEntry(id: string) {
+  if (!window.confirm('确定删除这条账单吗？')) return
+  pageError.value = ''
+  try {
+    await apiRequest(`/entries/${id}`, { method: 'DELETE' })
+    await loadEntries()
+  } catch (error) {
+    pageError.value = error instanceof Error ? error.message : '删除失败，请重试'
+  }
+}
+
+onMounted(async () => {
+  if (!token.value) return
+  try {
+    const result = await apiRequest<{ user: { email: string } }>('/auth/me')
+    userEmail.value = result.user.email
+    await loadEntries()
+    isAuthenticated.value = true
+  } catch (error) {
+    logout()
+    authError.value = error instanceof Error ? error.message : '无法连接服务，请稍后重试'
   }
 })
-
-watch(entries, (value) => localStorage.setItem(STORAGE_KEY, JSON.stringify(value)), { deep: true })
-
-function addExpense() {
-  const value = Number(amount.value)
-  if (!Number.isFinite(value) || value <= 0 || !note.value.trim()) return
-  const now = new Date()
-  entries.value.unshift({ id: Date.now(), title: note.value.trim(), category: '其他支出', time: '刚刚', amountMinor: Math.round(value * 100), type: 'expense', iconKey: 'other', color: 'blue', occurredAt: now.toISOString() })
-  amount.value = ''; note.value = ''; showAdd.value = false
-}
 </script>
 
 <template>
-  <main class="app-shell">
+  <main v-if="!isAuthenticated" class="auth-shell">
+    <form class="auth-card" @submit.prevent="submitAuth">
+      <div class="auth-brand"><div class="brand-mark"><Wallet :size="22" /></div><span>Memo<span class="brand-light">Ledger</span></span></div>
+      <div class="eyebrow">YOUR PERSONAL FINANCE SPACE</div>
+      <h1>{{ authMode === 'register' ? '创建你的记账空间' : '欢迎回来' }}</h1>
+      <p class="auth-subtitle">{{ authMode === 'register' ? '注册后即可在云端安全保存你的账单。' : '登录后继续管理你的收支记录。' }}</p>
+      <label>邮箱地址<input v-model="authEmail" type="email" autocomplete="email" required placeholder="name@example.com" /></label>
+      <label>登录密码<input v-model="authPassword" type="password" :autocomplete="authMode === 'register' ? 'new-password' : 'current-password'" minlength="10" maxlength="128" required placeholder="至少 10 位字符" /></label>
+      <p v-if="authError" class="form-error">{{ authError }}</p>
+      <button class="primary-btn auth-submit" type="submit" :disabled="authLoading">{{ authLoading ? '请稍候…' : authMode === 'register' ? '创建账户' : '登录' }}</button>
+      <p class="auth-switch">{{ authMode === 'register' ? '已经有账户？' : '还没有账户？' }}<button type="button" @click="authMode = authMode === 'register' ? 'login' : 'register'; authError = ''">{{ authMode === 'register' ? '直接登录' : '立即注册' }}</button></p>
+      <small class="auth-security">密码经过 PBKDF2 哈希处理，不会以明文保存。</small>
+    </form>
+  </main>
+
+  <main v-else class="app-shell">
     <aside class="sidebar">
       <div class="brand"><div class="brand-mark"><Wallet :size="21" /></div><span>Memo<span class="brand-light">Ledger</span></span></div>
       <div class="side-label">工作台</div>
@@ -83,9 +193,10 @@ function addExpense() {
     </aside>
 
     <section class="main-area">
-      <header class="topbar"><div class="breadcrumb">工作台 <span>/</span> 总览</div><div class="top-actions"><button class="icon-btn"><Search :size="18" /></button><button class="date-btn"><CalendarDays :size="16" /> {{ monthLabel }}</button><div class="avatar small">M</div></div></header>
+      <header class="topbar"><div class="breadcrumb">工作台 <span>/</span> 总览</div><div class="top-actions"><button class="icon-btn"><Search :size="18" /></button><button class="date-btn"><CalendarDays :size="16" /> {{ monthLabel }}</button><span class="user-email">{{ userEmail }}</span><button class="icon-btn" title="退出登录" @click="logout"><LogOut :size="17" /></button></div></header>
       <div class="content">
-        <div class="welcome-row"><div><div class="eyebrow">YOUR FINANCIAL OVERVIEW</div><h1>早上好，今天也要好好记账 <span>✦</span></h1><p>每一笔记录，都是更了解自己的开始。</p></div><button class="primary-btn" @click="showAdd = true"><Plus :size="18" /> 记一笔</button></div>
+        <div class="welcome-row"><div><div class="eyebrow">YOUR FINANCIAL OVERVIEW</div><h1>早上好，今天也要好好记账 <span>✦</span></h1><p>每一笔记录，都是更了解自己的开始。</p></div><button class="primary-btn" @click="openCreate"><Plus :size="18" /> 记一笔</button></div>
+        <p v-if="pageError" class="form-error page-error">{{ pageError }}</p>
 
         <div class="summary-grid">
           <article class="summary-card balance-card"><div class="card-top"><span>本月结余</span><span class="card-icon"><Wallet :size="18" /></span></div><div class="money">¥ {{ formatMoney(balanceMinor) }}</div><div class="card-foot"><span class="positive"><TrendingUp :size="14" /> 收入 - 支出</span><span>本月累计</span></div><div class="balance-decoration"></div></article>
@@ -99,12 +210,12 @@ function addExpense() {
           <section class="panel category-panel"><div class="panel-heading"><div><h2>支出分类</h2><p>了解钱都花在哪里</p></div><button class="more-link">查看全部 <ArrowUpRight :size="14" /></button></div><div class="donut-wrap"><div class="donut"><div class="donut-center"><strong>¥{{ formatMoney(totalExpenseMinor) }}</strong><small>总支出</small></div></div></div><div class="category-list"><div v-for="category in [...new Set(monthEntries.filter(item => item.type === 'expense').map(item => item.category))]" :key="category"><i class="cat-dot food"></i><span>{{ category }}</span><strong>¥{{ formatMoney(monthEntries.filter(item => item.type === 'expense' && item.category === category).reduce((sum, item) => sum + item.amountMinor, 0)) }}</strong><small>{{ totalExpenseMinor ? (monthEntries.filter(item => item.type === 'expense' && item.category === category).reduce((sum, item) => sum + item.amountMinor, 0) / totalExpenseMinor * 100).toFixed(1) : '0.0' }}%</small></div></div></section>
         </div>
 
-        <section class="panel transactions"><div class="panel-heading"><div><h2>最近账单</h2><p>记录生活中的每一笔收支</p></div><button class="more-link">全部账单 <ArrowUpRight :size="14" /></button></div><div class="table-head"><span>账单信息</span><span>分类</span><span>时间</span><span class="align-right">金额</span></div><div v-for="item in entries" :key="item.id" class="transaction-row"><div class="transaction-title"><span class="transaction-icon" :class="item.color"><component :is="iconMap[item.iconKey]" :size="17" /></span><strong>{{ item.title }}</strong></div><span class="muted">{{ item.category }}</span><span class="muted">{{ item.time }}</span><strong class="amount" :class="{ positive: item.type === 'income' }">{{ item.type === 'income' ? '+' : '-' }}¥{{ formatMoney(item.amountMinor) }}</strong></div></section>
-        <div class="ai-tip"><div class="ai-icon"><Sparkles :size="19" /></div><div><strong>试试 AI 智能记账</strong><p>输入「午餐花了 35 元」，AI 帮你自动整理账单信息。</p></div><button @click="showAdd = true">立即体验 <ArrowUpRight :size="15" /></button></div>
+        <section class="panel transactions"><div class="panel-heading"><div><h2>最近账单</h2><p>记录生活中的每一笔收支</p></div><button class="more-link">全部账单 <ArrowUpRight :size="14" /></button></div><div class="table-head"><span>账单信息</span><span>分类</span><span>时间</span><span class="align-right">金额 / 操作</span></div><div v-for="item in entries" :key="item.id" class="transaction-row"><div class="transaction-title"><span class="transaction-icon" :class="item.color"><component :is="iconMap[item.iconKey]" :size="17" /></span><strong>{{ item.title }}</strong></div><span class="muted">{{ item.category }}</span><span class="muted">{{ item.time }}</span><div class="row-actions"><strong class="amount" :class="{ positive: item.type === 'income' }">{{ item.type === 'income' ? '+' : '-' }}¥{{ formatMoney(item.amountMinor) }}</strong><button class="row-action" title="编辑账单" @click="openEdit(item)"><Pencil :size="14" /></button><button class="row-action danger" title="删除账单" @click="deleteEntry(item.id)"><Trash2 :size="14" /></button></div></div><div v-if="entries.length === 0" class="empty-state">还没有账单，点击右上角「记一笔」开始记录。</div></section>
+        <div class="ai-tip"><div class="ai-icon"><Sparkles :size="19" /></div><div><strong>试试 AI 智能记账</strong><p>输入「午餐花了 35 元」，AI 帮你自动整理账单信息。</p></div><button @click="openCreate">立即体验 <ArrowUpRight :size="15" /></button></div>
         <footer>MemoLedger <span>·</span> 让每一笔收支都清晰可见</footer>
       </div>
     </section>
 
-    <div v-if="showAdd" class="modal-backdrop" @click.self="showAdd = false"><form class="add-modal" @submit.prevent="addExpense"><div class="modal-title"><div><h2>记一笔支出</h2><p>先记下来，AI 助手稍后就能帮你整理。</p></div><button type="button" class="close-btn" @click="showAdd = false">×</button></div><label>消费内容<input v-model="note" autofocus placeholder="例如：午餐、打车、买咖啡" /></label><label>金额（元）<input v-model="amount" type="number" min="0.01" step="0.01" placeholder="0.00" /></label><button class="primary-btn submit-btn" type="submit">保存账单</button></form></div>
+    <div v-if="showAdd" class="modal-backdrop" @click.self="showAdd = false"><form class="add-modal" @submit.prevent="saveEntry"><div class="modal-title"><div><h2>{{ editingId ? '编辑账单' : '记一笔' }}</h2><p>账单将安全保存到你的云端账本。</p></div><button type="button" class="close-btn" @click="showAdd = false">×</button></div><label>收支类型<select v-model="entryType" @change="category = entryType === 'income' ? '其他收入' : '其他支出'"><option value="expense">支出</option><option value="income">收入</option></select></label><label>账单内容<input v-model="note" autofocus maxlength="200" required placeholder="例如：午餐、打车、工资" /></label><label>分类<input v-model="category" maxlength="40" required placeholder="例如：餐饮美食" /></label><label>金额（元）<input v-model="amount" type="number" min="0.01" step="0.01" required placeholder="0.00" /></label><p v-if="pageError" class="form-error">{{ pageError }}</p><button class="primary-btn submit-btn" type="submit" :disabled="saving">{{ saving ? '保存中…' : '保存账单' }}</button></form></div>
   </main>
 </template>

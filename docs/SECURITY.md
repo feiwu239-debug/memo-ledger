@@ -1,9 +1,13 @@
 ﻿# Data protection checklist
-- [ ] Authentication and session lifecycle
-- [ ] Enforce per-user ownership on every query and mutation
+- [x] Email registration/login with PBKDF2-SHA-256 password hashes
+- [x] Signed 7-day bearer tokens (HMAC-SHA-256)
+- [x] Enforce per-user ownership on every ledger query and mutation
+- [ ] Token refresh, revocation, password reset and account recovery
+- [ ] Rate limiting / Turnstile protection for public auth endpoints
 - [ ] Private R2 bucket; signed upload/download URLs
-- [ ] Rate limiting and request size limits
+- [ ] Request size limits and abuse monitoring
 - [ ] AI provider key stored as Worker secret
 - [ ] No sensitive ledger data in logs
 - [ ] Export and account deletion flows
 - [ ] Confirm AI-extracted transactions before persistence
+- [ ] Replace localStorage bearer-token storage with hardened cookie / platform secure storage before production

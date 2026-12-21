@@ -14,3 +14,15 @@ bucket_name = "memo-ledger-receipts"
 
 [vars]
 APP_ENV = "development"
+FRONTEND_ORIGIN = "http://localhost:5173"
+
+[observability]
+enabled = true
+
+[observability.logs]
+enabled = true
+head_sampling_rate = 1
+
+[observability.traces]
+enabled = true
+head_sampling_rate = 0.01

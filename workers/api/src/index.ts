@@ -1,10 +1,296 @@
-﻿import { Hono } from 'hono';
-import { cors } from 'hono/cors';
+import { Hono, type Context, type MiddlewareHandler } from 'hono'
+import { cors } from 'hono/cors'
 
-type Bindings = { DB: D1Database; RECEIPTS: R2Bucket; APP_ENV: string };
-const app = new Hono<{ Bindings: Bindings }>();
-app.use('/api/*', cors({ origin: '*', allowMethods: ['GET', 'POST', 'PATCH', 'DELETE', 'OPTIONS'], allowHeaders: ['Content-Type', 'Authorization'] }));
-app.get('/api/health', (c) => c.json({ ok: true, service: 'memo-ledger-api', environment: c.env.APP_ENV }));
-app.notFound((c) => c.json({ code: 'NOT_FOUND', message: '接口不存在' }, 404));
-app.onError((error, c) => { console.error(error); return c.json({ code: 'INTERNAL_ERROR', message: '服务器暂时不可用' }, 500); });
-export default app;
+// Wrangler generates the Cloudflare bindings; JWT_SECRET is provisioned separately as a secret.
+type Bindings = Env & { JWT_SECRET: string }
+
+type AuthVariables = { userId: string; email: string }
+type AppEnv = { Bindings: Bindings; Variables: AuthVariables }
+type LedgerType = 'expense' | 'income'
+type EntryRow = {
+  id: string
+  type: LedgerType
+  amount_minor: number
+  currency: string
+  category: string | null
+  note: string
+  occurred_at: string
+  created_at: string
+  updated_at: string
+}
+
+const app = new Hono<AppEnv>()
+const encoder = new TextEncoder()
+const TOKEN_TTL_SECONDS = 60 * 60 * 24 * 7
+const DEFAULT_CATEGORIES: Array<{ name: string; type: LedgerType; icon: string; color: string }> = [
+  { name: '餐饮美食', type: 'expense', icon: 'utensils', color: 'orange' },
+  { name: '交通出行', type: 'expense', icon: 'car', color: 'blue' },
+  { name: '生活购物', type: 'expense', icon: 'shopping', color: 'purple' },
+  { name: '其他支出', type: 'expense', icon: 'other', color: 'blue' },
+  { name: '工资收入', type: 'income', icon: 'income', color: 'green' },
+  { name: '其他收入', type: 'income', icon: 'income', color: 'green' },
+]
+
+function jsonError(c: Context<AppEnv>, status: 400 | 401 | 404 | 409 | 500, code: string, message: string) {
+  return c.json({ code, message }, status)
+}
+
+function base64UrlEncode(bytes: Uint8Array): string {
+  let binary = ''
+  for (const byte of bytes) binary += String.fromCharCode(byte)
+  return btoa(binary).replace(/=/g, '').replace(/\+/g, '-').replace(/\//g, '_')
+}
+
+function base64UrlDecode(value: string): Uint8Array {
+  const normalized = value.replace(/-/g, '+').replace(/_/g, '/')
+  const binary = atob(normalized + '='.repeat((4 - normalized.length % 4) % 4))
+  return Uint8Array.from(binary, (char) => char.charCodeAt(0))
+}
+
+async function signToken(payload: { sub: string; email: string; exp: number }, secret: string): Promise<string> {
+  const header = base64UrlEncode(encoder.encode(JSON.stringify({ alg: 'HS256', typ: 'JWT' })))
+  const body = base64UrlEncode(encoder.encode(JSON.stringify(payload)))
+  const content = `${header}.${body}`
+  const key = await crypto.subtle.importKey('raw', encoder.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'])
+  const signature = await crypto.subtle.sign('HMAC', key, encoder.encode(content))
+  return `${content}.${base64UrlEncode(new Uint8Array(signature))}`
+}
+
+async function verifyToken(token: string, secret: string): Promise<{ sub: string; email: string; exp: number } | null> {
+  try {
+    const [header, body, signature, extra] = token.split('.')
+    if (!header || !body || !signature || extra) return null
+    const parsedHeader = JSON.parse(new TextDecoder().decode(base64UrlDecode(header))) as { alg?: string }
+    if (parsedHeader.alg !== 'HS256') return null
+    const key = await crypto.subtle.importKey('raw', encoder.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['verify'])
+    const valid = await crypto.subtle.verify('HMAC', key, base64UrlDecode(signature), encoder.encode(`${header}.${body}`))
+    if (!valid) return null
+    const payload = JSON.parse(new TextDecoder().decode(base64UrlDecode(body))) as { sub?: string; email?: string; exp?: number }
+    if (!payload.sub || !payload.email || !payload.exp || payload.exp <= Math.floor(Date.now() / 1000)) return null
+    return { sub: payload.sub, email: payload.email, exp: payload.exp }
+  } catch {
+    return null
+  }
+}
+
+async function hashPassword(password: string): Promise<string> {
+  const salt = crypto.getRandomValues(new Uint8Array(16))
+  const key = await crypto.subtle.importKey('raw', encoder.encode(password), 'PBKDF2', false, ['deriveBits'])
+  const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', salt, iterations: 120_000, hash: 'SHA-256' }, key, 256)
+  return `pbkdf2_sha256$120000$${base64UrlEncode(salt)}$${base64UrlEncode(new Uint8Array(bits))}`
+}
+
+async function verifyPassword(password: string, stored: string): Promise<boolean> {
+  const [algorithm, iterationsText, saltText, expectedText] = stored.split('$')
+  if (algorithm !== 'pbkdf2_sha256' || !iterationsText || !saltText || !expectedText) return false
+  const iterations = Number(iterationsText)
+  if (!Number.isInteger(iterations) || iterations < 100_000 || iterations > 500_000) return false
+  const key = await crypto.subtle.importKey('raw', encoder.encode(password), 'PBKDF2', false, ['deriveBits'])
+  const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', salt: base64UrlDecode(saltText), iterations, hash: 'SHA-256' }, key, 256)
+  const actual = new Uint8Array(bits)
+  const expected = base64UrlDecode(expectedText)
+  if (actual.length !== expected.length) return false
+  return crypto.subtle.timingSafeEqual(actual, expected)
+}
+
+async function issueToken(user: { id: string; email: string }, secret: string): Promise<string> {
+  return signToken({ sub: user.id, email: user.email, exp: Math.floor(Date.now() / 1000) + TOKEN_TTL_SECONDS }, secret)
+}
+
+const authenticate: MiddlewareHandler<AppEnv> = async (c, next) => {
+  const authorization = c.req.header('Authorization') || ''
+  const token = authorization.startsWith('Bearer ') ? authorization.slice(7) : ''
+  const payload = token ? await verifyToken(token, c.env.JWT_SECRET) : null
+  if (!payload) return jsonError(c, 401, 'UNAUTHORIZED', '请先登录或重新登录')
+  c.set('userId', payload.sub)
+  c.set('email', payload.email)
+  await next()
+}
+
+function formatEntry(row: EntryRow) {
+  const category = row.category || (row.type === 'income' ? '其他收入' : '其他支出')
+  const iconKey = category === '餐饮美食' ? 'utensils'
+    : category === '交通出行' ? 'car'
+      : category === '生活购物' ? 'shopping'
+        : row.type === 'income' ? 'income' : 'other'
+  const color = iconKey === 'utensils' ? 'orange' : iconKey === 'car' ? 'blue' : iconKey === 'shopping' ? 'purple' : 'green'
+  const date = new Date(row.occurred_at)
+  const now = new Date()
+  const time = date.toDateString() === now.toDateString()
+    ? `今天 ${date.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false })}`
+    : date.toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false })
+  return {
+    id: row.id,
+    title: row.note,
+    category,
+    time,
+    amountMinor: row.amount_minor,
+    currency: row.currency,
+    type: row.type,
+    iconKey,
+    color,
+    occurredAt: row.occurred_at,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  }
+}
+
+async function resolveCategoryId(db: D1Database, userId: string, name: string, type: LedgerType): Promise<string> {
+  const existing = await db.prepare('SELECT id FROM categories WHERE user_id = ? AND name = ? AND type = ? LIMIT 1')
+    .bind(userId, name, type).first<{ id: string }>()
+  if (existing) return existing.id
+  await db.prepare('INSERT INTO categories (id, user_id, name, type) VALUES (?, ?, ?, ?) ON CONFLICT(user_id, name, type) DO NOTHING')
+    .bind(crypto.randomUUID(), userId, name, type).run()
+  const resolved = await db.prepare('SELECT id FROM categories WHERE user_id = ? AND name = ? AND type = ? LIMIT 1')
+    .bind(userId, name, type).first<{ id: string }>()
+  if (!resolved) throw new Error('Unable to resolve ledger category')
+  return resolved.id
+}
+
+app.use('/api/*', cors({
+  origin: (origin, c) => {
+    const allowed = c.env.FRONTEND_ORIGIN
+    if (!origin || !allowed || allowed === '*') return allowed === '*' ? '*' : origin
+    return origin === allowed ? origin : ''
+  },
+  allowMethods: ['GET', 'POST', 'PATCH', 'DELETE', 'OPTIONS'],
+  allowHeaders: ['Content-Type', 'Authorization'],
+  maxAge: 86400,
+}))
+
+app.get('/api/health', (c) => c.json({ ok: true, service: 'memo-ledger-api', environment: c.env.APP_ENV }))
+
+app.post('/api/auth/register', async (c) => {
+  if (!c.env.JWT_SECRET || c.env.JWT_SECRET.length < 32) return jsonError(c, 500, 'AUTH_NOT_CONFIGURED', '服务端认证密钥尚未正确配置')
+  const body = await c.req.json<{ email?: string; password?: string }>().catch(() => ({} as { email?: string; password?: string }))
+  const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : ''
+  const password = typeof body.password === 'string' ? body.password : ''
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 254) return jsonError(c, 400, 'INVALID_EMAIL', '请输入有效的邮箱地址')
+  if (password.length < 10 || password.length > 128) return jsonError(c, 400, 'INVALID_PASSWORD', '密码长度需要为 10 到 128 位')
+
+  const existing = await c.env.DB.prepare('SELECT id FROM users WHERE email = ? LIMIT 1').bind(email).first<{ id: string }>()
+  if (existing) return jsonError(c, 409, 'EMAIL_EXISTS', '该邮箱已经注册')
+  const userId = crypto.randomUUID()
+  const passwordHash = await hashPassword(password)
+  try {
+    const statements = [
+      c.env.DB.prepare('INSERT INTO users (id, email, password_hash) VALUES (?, ?, ?)').bind(userId, email, passwordHash),
+      ...DEFAULT_CATEGORIES.map((category) => c.env.DB.prepare('INSERT INTO categories (id, user_id, name, type, icon, color) VALUES (?, ?, ?, ?, ?, ?)')
+        .bind(crypto.randomUUID(), userId, category.name, category.type, category.icon, category.color)),
+    ]
+    await c.env.DB.batch(statements)
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'unknown'
+    if (message.includes('UNIQUE constraint failed')) return jsonError(c, 409, 'EMAIL_EXISTS', '该邮箱已经注册')
+    console.error(JSON.stringify({ event: 'register_failed', message }))
+    return jsonError(c, 500, 'REGISTER_FAILED', '注册暂时失败，请稍后重试')
+  }
+  const token = await issueToken({ id: userId, email }, c.env.JWT_SECRET)
+  return c.json({ token, tokenType: 'Bearer', expiresIn: TOKEN_TTL_SECONDS, user: { id: userId, email } }, 201)
+})
+
+app.post('/api/auth/login', async (c) => {
+  if (!c.env.JWT_SECRET || c.env.JWT_SECRET.length < 32) return jsonError(c, 500, 'AUTH_NOT_CONFIGURED', '服务端认证密钥尚未正确配置')
+  const body = await c.req.json<{ email?: string; password?: string }>().catch(() => ({} as { email?: string; password?: string }))
+  const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : ''
+  const password = typeof body.password === 'string' ? body.password : ''
+  if (!email || !password) return jsonError(c, 400, 'INVALID_CREDENTIALS', '请输入邮箱和密码')
+  const user = await c.env.DB.prepare('SELECT id, email, password_hash FROM users WHERE email = ? LIMIT 1')
+    .bind(email).first<{ id: string; email: string; password_hash: string }>()
+  if (!user || !(await verifyPassword(password, user.password_hash))) return jsonError(c, 401, 'INVALID_CREDENTIALS', '邮箱或密码错误')
+  const token = await issueToken({ id: user.id, email: user.email }, c.env.JWT_SECRET)
+  return c.json({ token, tokenType: 'Bearer', expiresIn: TOKEN_TTL_SECONDS, user: { id: user.id, email: user.email } })
+})
+
+app.use('/api/auth/me', authenticate)
+app.get('/api/auth/me', (c) => c.json({ user: { id: c.get('userId'), email: c.get('email') } }))
+
+app.use('/api/entries', authenticate)
+app.use('/api/entries/*', authenticate)
+
+app.get('/api/entries', async (c) => {
+  const requestedLimit = Number(c.req.query('limit') || 100)
+  const limit = Number.isFinite(requestedLimit) ? Math.min(Math.max(Math.trunc(requestedLimit), 1), 200) : 100
+  const rows = await c.env.DB.prepare(`
+    SELECT e.id, e.type, e.amount_minor, e.currency, e.note, e.occurred_at, e.created_at, e.updated_at, c.name AS category
+    FROM ledger_entries e
+    LEFT JOIN categories c ON c.id = e.category_id AND c.user_id = e.user_id
+    WHERE e.user_id = ? AND e.deleted_at IS NULL
+    ORDER BY e.occurred_at DESC, e.created_at DESC LIMIT ?
+  `).bind(c.get('userId'), limit).all<EntryRow>()
+  return c.json({ entries: (rows.results || []).map(formatEntry) })
+})
+
+app.post('/api/entries', async (c) => {
+  const body = await c.req.json<{ title?: string; category?: string; amountMinor?: number; type?: LedgerType; currency?: string; occurredAt?: string }>().catch(() => ({} as { title?: string; category?: string; amountMinor?: number; type?: LedgerType; currency?: string; occurredAt?: string }))
+  const title = typeof body.title === 'string' ? body.title.trim() : ''
+  const amountMinor = body.amountMinor
+  const type = body.type
+  const currency = typeof body.currency === 'string' ? body.currency.toUpperCase() : 'CNY'
+  const occurredAt = typeof body.occurredAt === 'string' && body.occurredAt ? body.occurredAt : new Date().toISOString()
+  const categoryName = (typeof body.category === 'string' ? body.category.trim() : '') || (type === 'income' ? '其他收入' : '其他支出')
+  if (!title || title.length > 200) return jsonError(c, 400, 'INVALID_TITLE', '账单内容不能为空且不能超过 200 个字符')
+  if (!Number.isSafeInteger(amountMinor) || !amountMinor || amountMinor < 1 || amountMinor > 1_000_000_000_000) return jsonError(c, 400, 'INVALID_AMOUNT', '金额必须为有效的正整数分')
+  if (type !== 'expense' && type !== 'income') return jsonError(c, 400, 'INVALID_TYPE', '账单类型不正确')
+  if (!/^[A-Z]{3}$/.test(currency)) return jsonError(c, 400, 'INVALID_CURRENCY', '币种必须为 3 位字母代码')
+  if (!Number.isFinite(Date.parse(occurredAt))) return jsonError(c, 400, 'INVALID_DATE', '账单时间不正确')
+  if (categoryName.length > 40) return jsonError(c, 400, 'INVALID_CATEGORY', '分类名称不能超过 40 个字符')
+
+  const userId = c.get('userId')
+  const categoryId = await resolveCategoryId(c.env.DB, userId, categoryName, type)
+  const id = crypto.randomUUID()
+  await c.env.DB.prepare('INSERT INTO ledger_entries (id, user_id, type, amount_minor, currency, category_id, note, occurred_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+    .bind(id, userId, type, amountMinor, currency, categoryId, title, new Date(occurredAt).toISOString()).run()
+  const row = await c.env.DB.prepare(`
+    SELECT e.id, e.type, e.amount_minor, e.currency, e.note, e.occurred_at, e.created_at, e.updated_at, c.name AS category
+    FROM ledger_entries e LEFT JOIN categories c ON c.id = e.category_id AND c.user_id = e.user_id
+    WHERE e.id = ? AND e.user_id = ?
+  `).bind(id, userId).first<EntryRow>()
+  return c.json({ entry: row ? formatEntry(row) : null }, 201)
+})
+
+app.patch('/api/entries/:id', async (c) => {
+  const id = c.req.param('id')
+  const userId = c.get('userId')
+  const existing = await c.env.DB.prepare('SELECT id, type, amount_minor, note, occurred_at, category_id FROM ledger_entries WHERE id = ? AND user_id = ? AND deleted_at IS NULL')
+    .bind(id, userId).first<{ id: string; type: LedgerType; amount_minor: number; note: string; occurred_at: string; category_id: string | null }>()
+  if (!existing) return jsonError(c, 404, 'ENTRY_NOT_FOUND', '账单不存在')
+  const body = await c.req.json<{ title?: string; category?: string; amountMinor?: number; type?: LedgerType; occurredAt?: string }>().catch(() => ({} as { title?: string; category?: string; amountMinor?: number; type?: LedgerType; occurredAt?: string }))
+  const title = body.title === undefined ? existing.note : typeof body.title === 'string' ? body.title.trim() : ''
+  const amountMinor = body.amountMinor === undefined ? existing.amount_minor : body.amountMinor
+  const type = body.type || existing.type
+  const occurredAt = body.occurredAt === undefined ? existing.occurred_at : typeof body.occurredAt === 'string' ? body.occurredAt : ''
+  if (!title || title.length > 200) return jsonError(c, 400, 'INVALID_TITLE', '账单内容不能为空且不能超过 200 个字符')
+  if (!Number.isSafeInteger(amountMinor) || !amountMinor || amountMinor < 1 || amountMinor > 1_000_000_000_000) return jsonError(c, 400, 'INVALID_AMOUNT', '金额必须为有效的正整数分')
+  if (type !== 'expense' && type !== 'income') return jsonError(c, 400, 'INVALID_TYPE', '账单类型不正确')
+  if (!Number.isFinite(Date.parse(occurredAt))) return jsonError(c, 400, 'INVALID_DATE', '账单时间不正确')
+  let categoryId = existing.category_id
+  if (body.category !== undefined || type !== existing.type) {
+    const categoryName = (typeof body.category === 'string' ? body.category.trim() : '') || (type === 'income' ? '其他收入' : '其他支出')
+    if (categoryName.length > 40) return jsonError(c, 400, 'INVALID_CATEGORY', '分类名称不能超过 40 个字符')
+    categoryId = await resolveCategoryId(c.env.DB, userId, categoryName, type)
+  }
+  await c.env.DB.prepare('UPDATE ledger_entries SET type = ?, amount_minor = ?, category_id = ?, note = ?, occurred_at = ?, updated_at = strftime(\'%Y-%m-%dT%H:%M:%fZ\',\'now\') WHERE id = ? AND user_id = ?')
+    .bind(type, amountMinor, categoryId, title, new Date(occurredAt).toISOString(), id, userId).run()
+  const row = await c.env.DB.prepare(`
+    SELECT e.id, e.type, e.amount_minor, e.currency, e.note, e.occurred_at, e.created_at, e.updated_at, c.name AS category
+    FROM ledger_entries e LEFT JOIN categories c ON c.id = e.category_id AND c.user_id = e.user_id
+    WHERE e.id = ? AND e.user_id = ?
+  `).bind(id, userId).first<EntryRow>()
+  return c.json({ entry: row ? formatEntry(row) : null })
+})
+
+app.delete('/api/entries/:id', async (c) => {
+  const result = await c.env.DB.prepare("UPDATE ledger_entries SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ','now'), updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id = ? AND user_id = ? AND deleted_at IS NULL")
+    .bind(c.req.param('id'), c.get('userId')).run()
+  if (!result.meta.changes) return jsonError(c, 404, 'ENTRY_NOT_FOUND', '账单不存在')
+  return c.json({ ok: true })
+})
+
+app.notFound((c) => c.json({ code: 'NOT_FOUND', message: '接口不存在' }, 404))
+app.onError((error, c) => {
+  console.error(JSON.stringify({ event: 'request_failed', path: new URL(c.req.url).pathname, message: error instanceof Error ? error.message : 'unknown', stack: error instanceof Error ? error.stack : undefined }))
+  return c.json({ code: 'INTERNAL_ERROR', message: '服务器暂时不可用' }, 500)
+})
+
+export default app
