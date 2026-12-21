@@ -5,15 +5,11 @@ compatibility_date = "2026-12-21"
 [[d1_databases]]
 binding = "DB"
 database_name = "memo-ledger-db"
-database_id = "REPLACE_AFTER_D1_CREATE"
+database_id = "c740b588-45c3-482a-baed-1231f515e59b"
 migrations_dir = "../../database/migrations"
 
-[[r2_buckets]]
-binding = "RECEIPTS"
-bucket_name = "memo-ledger-receipts"
-
 [vars]
-APP_ENV = "development"
+APP_ENV = "production"
 FRONTEND_ORIGIN = "http://localhost:5173"
 
 [observability]
