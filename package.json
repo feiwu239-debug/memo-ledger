@@ -1,0 +1,14 @@
+﻿{
+  "name": "memo-ledger",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "workspaces": ["apps/web", "workers/api", "packages/shared"],
+  "scripts": {
+    "dev": "npm run dev -w @memo-ledger/web",
+    "build": "npm run build -w @memo-ledger/web",
+    "typecheck": "npm run typecheck -w @memo-ledger/web",
+    "dev:api": "npm run dev -w @memo-ledger/api",
+    "deploy:api": "npm run deploy -w @memo-ledger/api"
+  }
+}
