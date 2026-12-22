@@ -34,6 +34,7 @@ const entries = ref<LedgerEntry[]>([])
 const entryKeyword = ref('')
 const entryTypeFilter = ref<'all' | 'expense' | 'income'>('all')
 const entryCategoryFilter = ref('all')
+const analyticsMonth = ref(`${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}`)
 const token = ref(localStorage.getItem(TOKEN_KEY) || '')
 const userEmail = ref('')
 const authMode = ref<'login' | 'register'>('register')
@@ -68,6 +69,42 @@ const filteredEntries = computed(() => {
     return matchesKeyword && matchesType && matchesCategory
   })
 })
+const analyticsMonthDate = computed(() => {
+  const [year, month] = analyticsMonth.value.split('-').map(Number)
+  return new Date(year, month - 1, 1)
+})
+const analyticsEntries = computed(() => entries.value.filter((item) => {
+  const date = new Date(item.occurredAt)
+  return date.getFullYear() === analyticsMonthDate.value.getFullYear() && date.getMonth() === analyticsMonthDate.value.getMonth()
+}))
+const analyticsExpenseMinor = computed(() => analyticsEntries.value.filter((item) => item.type === 'expense').reduce((sum, item) => sum + item.amountMinor, 0))
+const analyticsIncomeMinor = computed(() => analyticsEntries.value.filter((item) => item.type === 'income').reduce((sum, item) => sum + item.amountMinor, 0))
+const analyticsBalanceMinor = computed(() => analyticsIncomeMinor.value - analyticsExpenseMinor.value)
+const analyticsCategoryTotals = computed(() => {
+  const totals = new Map<string, number>()
+  analyticsEntries.value.filter((item) => item.type === 'expense').forEach((item) => totals.set(item.category, (totals.get(item.category) || 0) + item.amountMinor))
+  return [...totals.entries()].map(([name, amountMinor]) => ({ name, amountMinor, percent: analyticsExpenseMinor.value ? amountMinor / analyticsExpenseMinor.value * 100 : 0 }))
+    .sort((a, b) => b.amountMinor - a.amountMinor)
+})
+const analyticsTrend = computed(() => Array.from({ length: 6 }, (_, index) => {
+  const date = new Date(analyticsMonthDate.value.getFullYear(), analyticsMonthDate.value.getMonth() - 5 + index, 1)
+  const key = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}`
+  const monthItems = entries.value.filter((item) => {
+    const occurred = new Date(item.occurredAt)
+    return occurred.getFullYear() === date.getFullYear() && occurred.getMonth() === date.getMonth()
+  })
+  return {
+    key,
+    label: `${date.getMonth() + 1}月`,
+    income: monthItems.filter((item) => item.type === 'income').reduce((sum, item) => sum + item.amountMinor, 0),
+    expense: monthItems.filter((item) => item.type === 'expense').reduce((sum, item) => sum + item.amountMinor, 0),
+  }
+}))
+const analyticsTrendMax = computed(() => Math.max(1, ...analyticsTrend.value.flatMap((item) => [item.income, item.expense])))
+const analyticsMonthOptions = computed(() => Array.from({ length: 12 }, (_, index) => {
+  const date = new Date(today.getFullYear(), today.getMonth() - index, 1)
+  return { value: `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}`, label: `${date.getFullYear()}年${date.getMonth() + 1}月` }
+}))
 
 function formatMoney(amountMinor: number) {
   return (amountMinor / 100).toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
@@ -254,6 +291,31 @@ onMounted(async () => {
             <div class="table-head"><span>账单信息</span><span>分类</span><span>时间</span><span class="align-right">金额 / 操作</span></div>
             <div v-for="item in filteredEntries" :key="item.id" class="transaction-row"><div class="transaction-title"><span class="transaction-icon" :class="item.color"><component :is="iconMap[item.iconKey]" :size="17" /></span><strong>{{ item.title }}</strong></div><span class="muted">{{ item.category }}</span><span class="muted">{{ item.time }}</span><div class="row-actions"><strong class="amount" :class="{ positive: item.type === 'income' }">{{ item.type === 'income' ? '+' : '-' }}¥{{ formatMoney(item.amountMinor) }}</strong><button class="row-action" title="编辑账单" @click="openEdit(item)"><Pencil :size="14" /></button><button class="row-action danger" title="删除账单" @click="deleteEntry(item.id)"><Trash2 :size="14" /></button></div></div>
             <div v-if="filteredEntries.length === 0" class="empty-state">{{ entries.length === 0 ? '还没有账单，点击右上角「记一笔」开始记录。' : '没有找到符合条件的账单，试试调整筛选条件。' }}</div>
+          </section>
+        </template>
+
+        <template v-else-if="route.name === 'analytics'">
+          <div class="page-heading"><div><div class="eyebrow">FINANCIAL INSIGHTS</div><h1>统计分析</h1><p>从真实账单中了解每月收支和消费结构。</p></div><select v-model="analyticsMonth" class="analytics-month-select" aria-label="统计月份"><option v-for="option in analyticsMonthOptions" :key="option.value" :value="option.value">{{ option.label }}</option></select></div>
+          <p v-if="pageError" class="form-error page-error">{{ pageError }}</p>
+          <div class="summary-grid analytics-summary">
+            <article class="summary-card"><div class="card-top"><span>本月收入</span><span class="card-icon income"><TrendingUp :size="18" /></span></div><div class="money">¥ {{ formatMoney(analyticsIncomeMinor) }}</div><div class="card-foot">{{ analyticsEntries.filter(item => item.type === 'income').length }} 笔收入</div></article>
+            <article class="summary-card"><div class="card-top"><span>本月支出</span><span class="card-icon expense"><TrendingDown :size="18" /></span></div><div class="money">¥ {{ formatMoney(analyticsExpenseMinor) }}</div><div class="card-foot">{{ analyticsEntries.filter(item => item.type === 'expense').length }} 笔支出</div></article>
+            <article class="summary-card balance-card"><div class="card-top"><span>本月结余</span><span class="card-icon"><Wallet :size="18" /></span></div><div class="money">¥ {{ formatMoney(analyticsBalanceMinor) }}</div><div class="card-foot">收入减去支出</div></article>
+            <article class="summary-card"><div class="card-top"><span>记账笔数</span><span class="card-icon daily"><CalendarDays :size="18" /></span></div><div class="money">{{ analyticsEntries.length }} <span class="decimal">笔</span></div><div class="card-foot">所选月份的全部记录</div></article>
+          </div>
+          <div class="analytics-grid">
+            <section class="panel analytics-trend-panel"><div class="panel-heading"><div><h2>近 6 个月收支趋势</h2><p>以所选月份为结束月份</p></div><div class="chart-legend"><span><i class="legend-income"></i>收入</span><span><i class="legend-expense"></i>支出</span></div></div>
+              <div class="analytics-bars"><div v-for="item in analyticsTrend" :key="item.key" class="analytics-bar-group"><div class="analytics-bar-pair"><div class="analytics-bar income-bar" :style="{ height: `${Math.max(item.income / analyticsTrendMax * 100, item.income ? 3 : 0)}%` }" :title="`收入 ¥${formatMoney(item.income)}`"></div><div class="analytics-bar expense-bar" :style="{ height: `${Math.max(item.expense / analyticsTrendMax * 100, item.expense ? 3 : 0)}%` }" :title="`支出 ¥${formatMoney(item.expense)}`"></div></div><span>{{ item.label }}</span></div></div>
+              <div v-if="!analyticsTrend.some(item => item.income || item.expense)" class="empty-state">暂无趋势数据，新增几笔账单后就能看到变化。</div>
+            </section>
+            <section class="panel analytics-category-panel"><div class="panel-heading"><div><h2>支出分类排行</h2><p>所选月份的支出构成</p></div></div>
+              <div v-if="analyticsCategoryTotals.length" class="analytics-category-list"><div v-for="(item, index) in analyticsCategoryTotals" :key="item.name" class="analytics-category-item"><div class="analytics-category-label"><strong>{{ index + 1 }}. {{ item.name }}</strong><span>¥{{ formatMoney(item.amountMinor) }} · {{ item.percent.toFixed(1) }}%</span></div><div class="category-track"><div class="category-fill" :style="{ width: `${item.percent}%` }"></div></div></div></div>
+              <div v-else class="empty-state">这个月还没有支出记录。</div>
+            </section>
+          </div>
+          <section class="panel analytics-detail-panel"><div class="panel-heading"><div><h2>本月收支明细</h2><p>{{ analyticsMonth }} · 共 {{ analyticsEntries.length }} 笔</p></div><RouterLink :to="{ name: 'entries' }" class="more-link">查看全部账单 <ArrowUpRight :size="14" /></RouterLink></div>
+            <div v-for="item in analyticsEntries.slice(0, 8)" :key="item.id" class="analytics-detail-row"><span>{{ item.title }}</span><span class="muted">{{ item.category }}</span><strong :class="item.type === 'income' ? 'positive' : 'amount'">{{ item.type === 'income' ? '+' : '-' }}¥{{ formatMoney(item.amountMinor) }}</strong></div>
+            <div v-if="!analyticsEntries.length" class="empty-state">所选月份暂无账单记录。</div>
           </section>
         </template>
 
