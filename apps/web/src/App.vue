@@ -31,6 +31,9 @@ const API_BASE = import.meta.env.VITE_API_BASE_URL || '/api'
 const TOKEN_KEY = 'memo-ledger.auth-token.v1'
 const today = new Date()
 const entries = ref<LedgerEntry[]>([])
+const entryKeyword = ref('')
+const entryTypeFilter = ref<'all' | 'expense' | 'income'>('all')
+const entryCategoryFilter = ref('all')
 const token = ref(localStorage.getItem(TOKEN_KEY) || '')
 const userEmail = ref('')
 const authMode = ref<'login' | 'register'>('register')
@@ -55,6 +58,16 @@ const totalExpenseMinor = computed(() => monthEntries.value.filter((item) => ite
 const totalIncomeMinor = computed(() => monthEntries.value.filter((item) => item.type === 'income').reduce((sum, item) => sum + item.amountMinor, 0))
 const balanceMinor = computed(() => totalIncomeMinor.value - totalExpenseMinor.value)
 const dailyExpenseMinor = computed(() => Math.round(totalExpenseMinor.value / Math.max(today.getDate(), 1)))
+const entryCategories = computed(() => [...new Set(entries.value.map((item) => item.category))].sort((a, b) => a.localeCompare(b, 'zh-CN')))
+const filteredEntries = computed(() => {
+  const keyword = entryKeyword.value.trim().toLocaleLowerCase()
+  return entries.value.filter((item) => {
+    const matchesKeyword = !keyword || `${item.title} ${item.category}`.toLocaleLowerCase().includes(keyword)
+    const matchesType = entryTypeFilter.value === 'all' || item.type === entryTypeFilter.value
+    const matchesCategory = entryCategoryFilter.value === 'all' || item.category === entryCategoryFilter.value
+    return matchesKeyword && matchesType && matchesCategory
+  })
+})
 
 function formatMoney(amountMinor: number) {
   return (amountMinor / 100).toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
@@ -231,10 +244,16 @@ onMounted(async () => {
           <div class="page-heading"><div><div class="eyebrow">TRANSACTION HISTORY</div><h1>账单明细</h1><p>查看和管理你的全部收入与支出记录。</p></div><button class="primary-btn" @click="openCreate"><Plus :size="18" /> 记一笔</button></div>
           <p v-if="pageError" class="form-error page-error">{{ pageError }}</p>
           <section class="panel transactions entries-panel">
-            <div class="entries-summary"><span>共 {{ entries.length }} 笔记录</span><strong>本月支出 ¥{{ formatMoney(totalExpenseMinor) }}</strong></div>
+            <div class="entries-summary"><span>显示 {{ filteredEntries.length }} / 共 {{ entries.length }} 笔记录</span><strong>本月支出 ¥{{ formatMoney(totalExpenseMinor) }}</strong></div>
+            <div class="entries-filters">
+              <label class="entry-search"><Search :size="16" /><input v-model="entryKeyword" type="search" placeholder="搜索账单内容或分类" /></label>
+              <select v-model="entryTypeFilter" aria-label="收支类型"><option value="all">全部收支</option><option value="expense">仅支出</option><option value="income">仅收入</option></select>
+              <select v-model="entryCategoryFilter" aria-label="账单分类"><option value="all">全部分类</option><option v-for="item in entryCategories" :key="item" :value="item">{{ item }}</option></select>
+              <button v-if="entryKeyword || entryTypeFilter !== 'all' || entryCategoryFilter !== 'all'" class="clear-filters" @click="entryKeyword = ''; entryTypeFilter = 'all'; entryCategoryFilter = 'all'">清空筛选</button>
+            </div>
             <div class="table-head"><span>账单信息</span><span>分类</span><span>时间</span><span class="align-right">金额 / 操作</span></div>
-            <div v-for="item in entries" :key="item.id" class="transaction-row"><div class="transaction-title"><span class="transaction-icon" :class="item.color"><component :is="iconMap[item.iconKey]" :size="17" /></span><strong>{{ item.title }}</strong></div><span class="muted">{{ item.category }}</span><span class="muted">{{ item.time }}</span><div class="row-actions"><strong class="amount" :class="{ positive: item.type === 'income' }">{{ item.type === 'income' ? '+' : '-' }}¥{{ formatMoney(item.amountMinor) }}</strong><button class="row-action" title="编辑账单" @click="openEdit(item)"><Pencil :size="14" /></button><button class="row-action danger" title="删除账单" @click="deleteEntry(item.id)"><Trash2 :size="14" /></button></div></div>
-            <div v-if="entries.length === 0" class="empty-state">还没有账单，点击右上角「记一笔」开始记录。</div>
+            <div v-for="item in filteredEntries" :key="item.id" class="transaction-row"><div class="transaction-title"><span class="transaction-icon" :class="item.color"><component :is="iconMap[item.iconKey]" :size="17" /></span><strong>{{ item.title }}</strong></div><span class="muted">{{ item.category }}</span><span class="muted">{{ item.time }}</span><div class="row-actions"><strong class="amount" :class="{ positive: item.type === 'income' }">{{ item.type === 'income' ? '+' : '-' }}¥{{ formatMoney(item.amountMinor) }}</strong><button class="row-action" title="编辑账单" @click="openEdit(item)"><Pencil :size="14" /></button><button class="row-action danger" title="删除账单" @click="deleteEntry(item.id)"><Trash2 :size="14" /></button></div></div>
+            <div v-if="filteredEntries.length === 0" class="empty-state">{{ entries.length === 0 ? '还没有账单，点击右上角「记一笔」开始记录。' : '没有找到符合条件的账单，试试调整筛选条件。' }}</div>
           </section>
         </template>
 
