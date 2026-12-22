@@ -1,5 +1,5 @@
 ﻿<script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
 import { Wallet, TrendingDown, TrendingUp, Plus, Search, CalendarDays, Sparkles, ArrowUpRight, Coffee, Car, ShoppingBag, Utensils, MoreHorizontal, Pencil, Trash2, LogOut } from 'lucide-vue-next'
 
@@ -154,6 +154,10 @@ async function loadBudgets() {
   }
 }
 
+async function refreshLedgerData() {
+  await Promise.all([loadEntries(), loadBudgets()])
+}
+
 async function saveBudget() {
   const amountValue = Number(budgetAmount.value)
   if (!Number.isFinite(amountValue) || amountValue <= 0) {
@@ -250,7 +254,7 @@ async function saveEntry() {
     } else {
       await apiRequest('/entries', { method: 'POST', body: JSON.stringify(payload) })
     }
-    await loadEntries()
+    await refreshLedgerData()
     showAdd.value = false
   } catch (error) {
     pageError.value = error instanceof Error ? error.message : '保存失败，请重试'
@@ -264,11 +268,17 @@ async function deleteEntry(id: string) {
   pageError.value = ''
   try {
     await apiRequest(`/entries/${id}`, { method: 'DELETE' })
-    await loadEntries()
+    await refreshLedgerData()
   } catch (error) {
     pageError.value = error instanceof Error ? error.message : '删除失败，请重试'
   }
 }
+
+watch(() => route.name, (name, previousName) => {
+  if (name === 'budgets' && previousName !== 'budgets' && isAuthenticated.value) {
+    void loadBudgets()
+  }
+})
 
 onMounted(async () => {
   if (!token.value) return
