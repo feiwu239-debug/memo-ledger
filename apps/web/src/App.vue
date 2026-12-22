@@ -35,6 +35,13 @@ const entryKeyword = ref('')
 const entryTypeFilter = ref<'all' | 'expense' | 'income'>('all')
 const entryCategoryFilter = ref('all')
 const analyticsMonth = ref(`${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}`)
+type Budget = { id: string; month: string; category: string | null; amountMinor: number; spentMinor: number }
+const budgets = ref<Budget[]>([])
+const budgetMonth = ref(`${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}`)
+const budgetCategory = ref('')
+const budgetAmount = ref('')
+const budgetSaving = ref(false)
+const budgetLoading = ref(false)
 const token = ref(localStorage.getItem(TOKEN_KEY) || '')
 const userEmail = ref('')
 const authMode = ref<'login' | 'register'>('register')
@@ -105,6 +112,16 @@ const analyticsMonthOptions = computed(() => Array.from({ length: 12 }, (_, inde
   const date = new Date(today.getFullYear(), today.getMonth() - index, 1)
   return { value: `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}`, label: `${date.getFullYear()}年${date.getMonth() + 1}月` }
 }))
+const budgetMonthOptions = analyticsMonthOptions
+const budgetExpenseCategories = computed(() => [...new Set([
+  '餐饮美食', '交通出行', '生活购物', '其他支出',
+  ...entries.value.filter((item) => item.type === 'expense').map((item) => item.category),
+])].sort((a, b) => a.localeCompare(b, 'zh-CN')))
+const overallBudget = computed(() => budgets.value.find((item) => !item.category))
+const budgetTotalMinor = computed(() => overallBudget.value?.amountMinor ?? budgets.value.reduce((sum, item) => sum + item.amountMinor, 0))
+const budgetSpentMinor = computed(() => overallBudget.value?.spentMinor ?? budgets.value.reduce((sum, item) => sum + item.spentMinor, 0))
+const budgetPercent = computed(() => budgetTotalMinor.value ? Math.min(100, budgetSpentMinor.value / budgetTotalMinor.value * 100) : 0)
+const budgetRemainingMinor = computed(() => budgetTotalMinor.value - budgetSpentMinor.value)
 
 function formatMoney(amountMinor: number) {
   return (amountMinor / 100).toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
@@ -125,6 +142,49 @@ async function loadEntries() {
   entries.value = result.entries
 }
 
+async function loadBudgets() {
+  budgetLoading.value = true
+  try {
+    const result = await apiRequest<{ budgets: Budget[] }>(`/budgets?month=${budgetMonth.value}`)
+    budgets.value = result.budgets
+  } catch (error) {
+    pageError.value = error instanceof Error ? error.message : '预算加载失败'
+  } finally {
+    budgetLoading.value = false
+  }
+}
+
+async function saveBudget() {
+  const amountValue = Number(budgetAmount.value)
+  if (!Number.isFinite(amountValue) || amountValue <= 0) {
+    pageError.value = '请输入有效的预算金额'
+    return
+  }
+  budgetSaving.value = true
+  pageError.value = ''
+  try {
+    await apiRequest('/budgets', { method: 'PUT', body: JSON.stringify({
+      month: budgetMonth.value, category: budgetCategory.value || null, amountMinor: Math.round(amountValue * 100),
+    }) })
+    budgetAmount.value = ''
+    await loadBudgets()
+  } catch (error) {
+    pageError.value = error instanceof Error ? error.message : '预算保存失败'
+  } finally {
+    budgetSaving.value = false
+  }
+}
+
+async function deleteBudget(id: string) {
+  if (!window.confirm('确定删除这项预算吗？')) return
+  try {
+    await apiRequest(`/budgets/${id}`, { method: 'DELETE' })
+    await loadBudgets()
+  } catch (error) {
+    pageError.value = error instanceof Error ? error.message : '预算删除失败'
+  }
+}
+
 async function submitAuth() {
   authError.value = ''
   authLoading.value = true
@@ -137,6 +197,7 @@ async function submitAuth() {
     userEmail.value = result.user.email
     authPassword.value = ''
     await loadEntries()
+    await loadBudgets()
     isAuthenticated.value = true
   } catch (error) {
     logout()
@@ -215,6 +276,7 @@ onMounted(async () => {
     const result = await apiRequest<{ user: { email: string } }>('/auth/me')
     userEmail.value = result.user.email
     await loadEntries()
+    await loadBudgets()
     isAuthenticated.value = true
   } catch (error) {
     logout()
@@ -317,6 +379,31 @@ onMounted(async () => {
             <div v-for="item in analyticsEntries.slice(0, 8)" :key="item.id" class="analytics-detail-row"><span>{{ item.title }}</span><span class="muted">{{ item.category }}</span><strong :class="item.type === 'income' ? 'positive' : 'amount'">{{ item.type === 'income' ? '+' : '-' }}¥{{ formatMoney(item.amountMinor) }}</strong></div>
             <div v-if="!analyticsEntries.length" class="empty-state">所选月份暂无账单记录。</div>
           </section>
+        </template>
+
+        <template v-else-if="route.name === 'budgets'">
+          <div class="page-heading"><div><div class="eyebrow">SPENDING PLAN</div><h1>预算管理</h1><p>为每个月设置总预算或分类预算，及时掌握消费进度。</p></div><select v-model="budgetMonth" class="analytics-month-select" aria-label="预算月份" @change="loadBudgets"><option v-for="option in budgetMonthOptions" :key="option.value" :value="option.value">{{ option.label }}</option></select></div>
+          <p v-if="pageError" class="form-error page-error">{{ pageError }}</p>
+          <div class="summary-grid budget-summary">
+            <article class="summary-card balance-card"><div class="card-top"><span>本月预算</span><span class="card-icon"><Wallet :size="18" /></span></div><div class="money">¥ {{ formatMoney(budgetTotalMinor) }}</div><div class="card-foot">{{ overallBudget ? '月度总预算' : '分类预算合计' }}</div></article>
+            <article class="summary-card"><div class="card-top"><span>已使用</span><span class="card-icon expense"><TrendingDown :size="18" /></span></div><div class="money">¥ {{ formatMoney(budgetSpentMinor) }}</div><div class="card-foot">{{ budgetPercent.toFixed(1) }}% 已使用</div></article>
+            <article class="summary-card"><div class="card-top"><span>{{ budgetRemainingMinor >= 0 ? '剩余预算' : '超出预算' }}</span><span class="card-icon income"><TrendingUp :size="18" /></span></div><div class="money">¥ {{ formatMoney(Math.abs(budgetRemainingMinor)) }}</div><div class="card-foot">{{ budgetRemainingMinor >= 0 ? '可继续支出' : '请留意控制支出' }}</div></article>
+            <article class="summary-card"><div class="card-top"><span>预算项目</span><span class="card-icon daily"><CalendarDays :size="18" /></span></div><div class="money">{{ budgets.length }} <span class="decimal">项</span></div><div class="card-foot">总预算及分类预算</div></article>
+          </div>
+          <section class="panel budget-overview"><div class="panel-heading"><div><h2>整体预算进度</h2><p>{{ budgetMonth }} · 按当月实际支出计算</p></div><strong class="budget-percent" :class="{ 'budget-over': budgetRemainingMinor < 0 }">{{ budgetPercent.toFixed(1) }}%</strong></div>
+            <div class="budget-track"><div class="budget-fill" :class="{ 'budget-fill-over': budgetRemainingMinor < 0 }" :style="{ width: `${budgetPercent}%` }"></div></div>
+            <div class="budget-track-label"><span>已支出 ¥{{ formatMoney(budgetSpentMinor) }}</span><span>预算 ¥{{ formatMoney(budgetTotalMinor) }}</span></div>
+            <div v-if="!budgets.length" class="empty-state">还没有设置预算。先添加一项月度总预算，或为常用支出分类设置预算。</div>
+            <div v-else-if="budgetRemainingMinor < 0" class="budget-warning">本月支出已超过预算 ¥{{ formatMoney(Math.abs(budgetRemainingMinor)) }}，建议检查消费情况。</div>
+          </section>
+          <div class="budget-layout">
+            <section class="panel"><div class="panel-heading"><div><h2>预算项目</h2><p>实际支出随账单自动更新</p></div></div>
+              <div v-if="budgetLoading" class="empty-state">正在加载预算…</div>
+              <div v-else-if="!budgets.length" class="empty-state">暂无预算项目</div>
+              <div v-for="item in budgets" :key="item.id" class="budget-item"><div class="budget-item-heading"><div><strong>{{ item.category || '月度总预算' }}</strong><small>预算 ¥{{ formatMoney(item.amountMinor) }} · 已用 ¥{{ formatMoney(item.spentMinor) }}</small></div><button class="row-action danger" title="删除预算" @click="deleteBudget(item.id)"><Trash2 :size="14" /></button></div><div class="budget-track"><div class="budget-fill" :class="{ 'budget-fill-over': item.spentMinor > item.amountMinor }" :style="{ width: `${Math.min(100, item.spentMinor / item.amountMinor * 100)}%` }"></div></div><div class="budget-track-label"><span>{{ (item.spentMinor / item.amountMinor * 100).toFixed(1) }}% 已使用</span><span :class="{ 'budget-over': item.spentMinor > item.amountMinor }">{{ item.spentMinor > item.amountMinor ? `超出 ¥${formatMoney(item.spentMinor - item.amountMinor)}` : `剩余 ¥${formatMoney(item.amountMinor - item.spentMinor)}` }}</span></div></div>
+            </section>
+            <section class="panel budget-form-panel"><div class="panel-heading"><div><h2>设置预算</h2><p>同一月份、同一分类再次保存会更新原预算</p></div></div><form class="budget-form" @submit.prevent="saveBudget"><label>预算类型<select v-model="budgetCategory"><option value="">月度总预算</option><option v-for="name in budgetExpenseCategories" :key="name" :value="name">{{ name }}</option></select></label><label>预算金额（元）<input v-model="budgetAmount" type="number" min="0.01" step="0.01" required placeholder="例如：3000.00" /></label><button class="primary-btn submit-btn" type="submit" :disabled="budgetSaving">{{ budgetSaving ? '保存中…' : '保存预算' }}</button></form><p class="budget-hint">分类预算按对应分类的支出统计；月度总预算统计所有支出。两者可同时设置。</p></section>
+          </div>
         </template>
 
         <template v-else>

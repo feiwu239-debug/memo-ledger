@@ -288,6 +288,63 @@ app.delete('/api/entries/:id', async (c) => {
   return c.json({ ok: true })
 })
 
+app.use('/api/budgets', authenticate)
+app.use('/api/budgets/*', authenticate)
+
+app.get('/api/budgets', async (c) => {
+  const month = c.req.query('month') || ''
+  if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) return jsonError(c, 400, 'INVALID_MONTH', '月份格式应为 YYYY-MM')
+  const rows = await c.env.DB.prepare(`
+    SELECT b.id, b.month, b.category_name, b.amount_minor,
+      COALESCE(SUM(e.amount_minor), 0) AS spent_minor
+    FROM budgets b
+    LEFT JOIN ledger_entries e ON e.user_id = b.user_id
+      AND e.type = 'expense' AND e.deleted_at IS NULL AND substr(e.occurred_at, 1, 7) = b.month
+      AND (b.category_name = '' OR e.category_id IN (
+        SELECT id FROM categories WHERE user_id = b.user_id AND name = b.category_name AND type = 'expense'
+      ))
+    WHERE b.user_id = ? AND b.month = ?
+    GROUP BY b.id
+    ORDER BY CASE WHEN b.category_name = '' THEN 0 ELSE 1 END, b.category_name
+  `).bind(c.get('userId'), month).all<{ id: string; month: string; category_name: string; amount_minor: number; spent_minor: number }>()
+  return c.json({ budgets: (rows.results || []).map((row) => ({
+    id: row.id, month: row.month, category: row.category_name || null,
+    amountMinor: row.amount_minor, spentMinor: row.spent_minor,
+  })) })
+})
+
+app.put('/api/budgets', async (c) => {
+  const body = await c.req.json<{ month?: string; category?: string | null; amountMinor?: number }>().catch(() => ({} as { month?: string; category?: string | null; amountMinor?: number }))
+  const month = typeof body.month === 'string' ? body.month : ''
+  const category = typeof body.category === 'string' ? body.category.trim() : ''
+  const amountMinor = body.amountMinor
+  if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) return jsonError(c, 400, 'INVALID_MONTH', '月份格式应为 YYYY-MM')
+  if (category.length > 40) return jsonError(c, 400, 'INVALID_CATEGORY', '分类名称不能超过 40 个字符')
+  if (!Number.isSafeInteger(amountMinor) || !amountMinor || amountMinor < 1 || amountMinor > 1_000_000_000_000) return jsonError(c, 400, 'INVALID_AMOUNT', '预算金额必须为有效的正整数分')
+  const userId = c.get('userId')
+  if (category) {
+    const exists = await c.env.DB.prepare("SELECT id FROM categories WHERE user_id = ? AND name = ? AND type = 'expense' LIMIT 1")
+      .bind(userId, category).first<{ id: string }>()
+    if (!exists) return jsonError(c, 400, 'CATEGORY_NOT_FOUND', '请选择已有的支出分类')
+  }
+  const id = crypto.randomUUID()
+  await c.env.DB.prepare(`
+    INSERT INTO budgets (id, user_id, month, category_name, amount_minor) VALUES (?, ?, ?, ?, ?)
+    ON CONFLICT(user_id, month, category_name) DO UPDATE SET
+      amount_minor = excluded.amount_minor, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+  `).bind(id, userId, month, category, amountMinor).run()
+  const budget = await c.env.DB.prepare('SELECT id, month, category_name, amount_minor FROM budgets WHERE user_id = ? AND month = ? AND category_name = ?')
+    .bind(userId, month, category).first<{ id: string; month: string; category_name: string; amount_minor: number }>()
+  return c.json({ budget: budget ? { id: budget.id, month: budget.month, category: budget.category_name || null, amountMinor: budget.amount_minor } : null })
+})
+
+app.delete('/api/budgets/:id', async (c) => {
+  const result = await c.env.DB.prepare('DELETE FROM budgets WHERE id = ? AND user_id = ?')
+    .bind(c.req.param('id'), c.get('userId')).run()
+  if (!result.meta.changes) return jsonError(c, 404, 'BUDGET_NOT_FOUND', '预算不存在')
+  return c.json({ ok: true })
+})
+
 app.notFound((c) => c.json({ code: 'NOT_FOUND', message: '接口不存在' }, 404))
 app.onError((error, c) => {
   console.error(JSON.stringify({ event: 'request_failed', path: new URL(c.req.url).pathname, message: error instanceof Error ? error.message : 'unknown', stack: error instanceof Error ? error.stack : undefined }))
