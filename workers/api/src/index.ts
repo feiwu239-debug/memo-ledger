@@ -22,6 +22,7 @@ type EntryRow = {
 const app = new Hono<AppEnv>()
 const encoder = new TextEncoder()
 const TOKEN_TTL_SECONDS = 60 * 60 * 24 * 7
+const PBKDF2_ITERATIONS = 100_000
 const DEFAULT_CATEGORIES: Array<{ name: string; type: LedgerType; icon: string; color: string }> = [
   { name: '餐饮美食', type: 'expense', icon: 'utensils', color: 'orange' },
   { name: '交通出行', type: 'expense', icon: 'car', color: 'blue' },
@@ -76,15 +77,15 @@ async function verifyToken(token: string, secret: string): Promise<{ sub: string
 async function hashPassword(password: string): Promise<string> {
   const salt = crypto.getRandomValues(new Uint8Array(16))
   const key = await crypto.subtle.importKey('raw', encoder.encode(password), 'PBKDF2', false, ['deriveBits'])
-  const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', salt, iterations: 120_000, hash: 'SHA-256' }, key, 256)
-  return `pbkdf2_sha256$120000$${base64UrlEncode(salt)}$${base64UrlEncode(new Uint8Array(bits))}`
+  const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', salt, iterations: PBKDF2_ITERATIONS, hash: 'SHA-256' }, key, 256)
+  return `pbkdf2_sha256$${PBKDF2_ITERATIONS}$${base64UrlEncode(salt)}$${base64UrlEncode(new Uint8Array(bits))}`
 }
 
 async function verifyPassword(password: string, stored: string): Promise<boolean> {
   const [algorithm, iterationsText, saltText, expectedText] = stored.split('$')
   if (algorithm !== 'pbkdf2_sha256' || !iterationsText || !saltText || !expectedText) return false
   const iterations = Number(iterationsText)
-  if (!Number.isInteger(iterations) || iterations < 100_000 || iterations > 500_000) return false
+  if (!Number.isInteger(iterations) || iterations < 100_000 || iterations > PBKDF2_ITERATIONS) return false
   const key = await crypto.subtle.importKey('raw', encoder.encode(password), 'PBKDF2', false, ['deriveBits'])
   const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', salt: base64UrlDecode(saltText), iterations, hash: 'SHA-256' }, key, 256)
   const actual = new Uint8Array(bits)
