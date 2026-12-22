@@ -6,6 +6,7 @@ import { Wallet, TrendingDown, TrendingUp, Plus, Search, CalendarDays, Sparkles,
 type LedgerEntry = {
   id: string
   title: string
+  categoryId: string | null
   category: string
   time: string
   amountMinor: number
@@ -14,6 +15,7 @@ type LedgerEntry = {
   color: string
   occurredAt: string
 }
+type LedgerCategory = { id: string; name: string; type: 'expense' | 'income'; icon: string | null; color: string | null; sortOrder: number }
 
 const monthLabel = new Intl.DateTimeFormat('zh-CN', { year: 'numeric', month: 'long' }).format(new Date())
 const route = useRoute()
@@ -31,6 +33,7 @@ const API_BASE = import.meta.env.VITE_API_BASE_URL || '/api'
 const TOKEN_KEY = 'memo-ledger.auth-token.v1'
 const today = new Date()
 const entries = ref<LedgerEntry[]>([])
+const categories = ref<LedgerCategory[]>([])
 const entryKeyword = ref('')
 const entryTypeFilter = ref<'all' | 'expense' | 'income'>('all')
 const entryCategoryFilter = ref('all')
@@ -38,7 +41,7 @@ const analyticsMonth = ref(`${today.getFullYear()}-${String(today.getMonth() + 1
 type Budget = { id: string; month: string; category: string | null; amountMinor: number; spentMinor: number }
 const budgets = ref<Budget[]>([])
 const budgetMonth = ref(`${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}`)
-const budgetCategory = ref('')
+const budgetCategoryId = ref('')
 const budgetAmount = ref('')
 const budgetSaving = ref(false)
 const budgetLoading = ref(false)
@@ -55,9 +58,14 @@ const saving = ref(false)
 const showAdd = ref(false)
 const note = ref('')
 const amount = ref('')
-const category = ref('其他支出')
+const entryCategoryId = ref('')
 const entryType = ref<'expense' | 'income'>('expense')
 const editingId = ref<string | null>(null)
+const categoryName = ref('')
+const categoryType = ref<'expense' | 'income'>('expense')
+const editingCategoryId = ref<string | null>(null)
+const categorySaving = ref(false)
+const categoryLoading = ref(false)
 const monthEntries = computed(() => entries.value.filter((item) => {
   const date = new Date(item.occurredAt)
   return date.getFullYear() === today.getFullYear() && date.getMonth() === today.getMonth()
@@ -113,10 +121,8 @@ const analyticsMonthOptions = computed(() => Array.from({ length: 12 }, (_, inde
   return { value: `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}`, label: `${date.getFullYear()}年${date.getMonth() + 1}月` }
 }))
 const budgetMonthOptions = analyticsMonthOptions
-const budgetExpenseCategories = computed(() => [...new Set([
-  '餐饮美食', '交通出行', '生活购物', '其他支出',
-  ...entries.value.filter((item) => item.type === 'expense').map((item) => item.category),
-])].sort((a, b) => a.localeCompare(b, 'zh-CN')))
+const expenseCategories = computed(() => categories.value.filter((item) => item.type === 'expense'))
+const incomeCategories = computed(() => categories.value.filter((item) => item.type === 'income'))
 const overallBudget = computed(() => budgets.value.find((item) => !item.category))
 const budgetTotalMinor = computed(() => overallBudget.value?.amountMinor ?? budgets.value.reduce((sum, item) => sum + item.amountMinor, 0))
 const budgetSpentMinor = computed(() => overallBudget.value?.spentMinor ?? budgets.value.reduce((sum, item) => sum + item.spentMinor, 0))
@@ -140,6 +146,16 @@ async function apiRequest<T>(path: string, options: RequestInit = {}): Promise<T
 async function loadEntries() {
   const result = await apiRequest<{ entries: LedgerEntry[] }>('/entries')
   entries.value = result.entries
+}
+
+async function loadCategories() {
+  categoryLoading.value = true
+  try {
+    const result = await apiRequest<{ categories: LedgerCategory[] }>('/categories')
+    categories.value = result.categories
+  } finally {
+    categoryLoading.value = false
+  }
 }
 
 async function loadBudgets() {
@@ -168,7 +184,7 @@ async function saveBudget() {
   pageError.value = ''
   try {
     await apiRequest('/budgets', { method: 'PUT', body: JSON.stringify({
-      month: budgetMonth.value, category: budgetCategory.value || null, amountMinor: Math.round(amountValue * 100),
+      month: budgetMonth.value, categoryId: budgetCategoryId.value || null, amountMinor: Math.round(amountValue * 100),
     }) })
     budgetAmount.value = ''
     await loadBudgets()
@@ -201,6 +217,7 @@ async function submitAuth() {
     userEmail.value = result.user.email
     authPassword.value = ''
     await loadEntries()
+    await loadCategories()
     await loadBudgets()
     isAuthenticated.value = true
   } catch (error) {
@@ -216,6 +233,8 @@ function logout() {
   userEmail.value = ''
   isAuthenticated.value = false
   entries.value = []
+  categories.value = []
+  budgets.value = []
   localStorage.removeItem(TOKEN_KEY)
 }
 
@@ -223,8 +242,8 @@ function openCreate() {
   editingId.value = null
   note.value = ''
   amount.value = ''
-  category.value = '其他支出'
   entryType.value = 'expense'
+  entryCategoryId.value = categories.value.find((item) => item.type === 'expense' && item.name === '其他支出')?.id || expenseCategories.value[0]?.id || ''
   pageError.value = ''
   showAdd.value = true
 }
@@ -233,10 +252,15 @@ function openEdit(item: LedgerEntry) {
   editingId.value = item.id
   note.value = item.title
   amount.value = (item.amountMinor / 100).toFixed(2)
-  category.value = item.category
   entryType.value = item.type
+  entryCategoryId.value = item.categoryId || categories.value.find((candidate) => candidate.type === item.type && candidate.name === item.category)?.id || ''
   pageError.value = ''
   showAdd.value = true
+}
+
+function onEntryTypeChange() {
+  const options = entryType.value === 'expense' ? expenseCategories.value : incomeCategories.value
+  entryCategoryId.value = options.find((item) => item.name === (entryType.value === 'income' ? '其他收入' : '其他支出'))?.id || options[0]?.id || ''
 }
 
 async function saveEntry() {
@@ -248,7 +272,11 @@ async function saveEntry() {
   saving.value = true
   pageError.value = ''
   try {
-    const payload = { title: note.value.trim(), category: category.value.trim(), amountMinor: Math.round(value * 100), type: entryType.value }
+    if (!entryCategoryId.value) {
+      pageError.value = '请先创建并选择一个分类'
+      return
+    }
+    const payload = { title: note.value.trim(), categoryId: entryCategoryId.value, amountMinor: Math.round(value * 100), type: entryType.value }
     if (editingId.value) {
       await apiRequest(`/entries/${editingId.value}`, { method: 'PATCH', body: JSON.stringify(payload) })
     } else {
@@ -274,6 +302,49 @@ async function deleteEntry(id: string) {
   }
 }
 
+function resetCategoryForm() {
+  editingCategoryId.value = null
+  categoryName.value = ''
+  categoryType.value = 'expense'
+}
+
+function editCategory(item: LedgerCategory) {
+  editingCategoryId.value = item.id
+  categoryName.value = item.name
+  categoryType.value = item.type
+}
+
+async function saveCategory() {
+  const name = categoryName.value.trim()
+  if (!name) { pageError.value = '请输入分类名称'; return }
+  categorySaving.value = true
+  pageError.value = ''
+  try {
+    if (editingCategoryId.value) {
+      await apiRequest(`/categories/${editingCategoryId.value}`, { method: 'PATCH', body: JSON.stringify({ name }) })
+    } else {
+      await apiRequest('/categories', { method: 'POST', body: JSON.stringify({ name, type: categoryType.value }) })
+    }
+    resetCategoryForm()
+    await Promise.all([loadCategories(), loadEntries(), loadBudgets()])
+  } catch (error) {
+    pageError.value = error instanceof Error ? error.message : '分类保存失败'
+  } finally {
+    categorySaving.value = false
+  }
+}
+
+async function deleteCategory(item: LedgerCategory) {
+  if (!window.confirm(`确定删除分类「${item.name}」吗？如果它已被账单或预算使用，系统会阻止删除。`)) return
+  pageError.value = ''
+  try {
+    await apiRequest(`/categories/${item.id}`, { method: 'DELETE' })
+    await loadCategories()
+  } catch (error) {
+    pageError.value = error instanceof Error ? error.message : '分类删除失败'
+  }
+}
+
 watch(() => route.name, (name, previousName) => {
   if (name === 'budgets' && previousName !== 'budgets' && isAuthenticated.value) {
     void loadBudgets()
@@ -286,6 +357,7 @@ onMounted(async () => {
     const result = await apiRequest<{ user: { email: string } }>('/auth/me')
     userEmail.value = result.user.email
     await loadEntries()
+    await loadCategories()
     await loadBudgets()
     isAuthenticated.value = true
   } catch (error) {
@@ -412,7 +484,33 @@ onMounted(async () => {
               <div v-else-if="!budgets.length" class="empty-state">暂无预算项目</div>
               <div v-for="item in budgets" :key="item.id" class="budget-item"><div class="budget-item-heading"><div><strong>{{ item.category || '月度总预算' }}</strong><small>预算 ¥{{ formatMoney(item.amountMinor) }} · 已用 ¥{{ formatMoney(item.spentMinor) }}</small></div><button class="row-action danger" title="删除预算" @click="deleteBudget(item.id)"><Trash2 :size="14" /></button></div><div class="budget-track"><div class="budget-fill" :class="{ 'budget-fill-over': item.spentMinor > item.amountMinor }" :style="{ width: `${Math.min(100, item.spentMinor / item.amountMinor * 100)}%` }"></div></div><div class="budget-track-label"><span>{{ (item.spentMinor / item.amountMinor * 100).toFixed(1) }}% 已使用</span><span :class="{ 'budget-over': item.spentMinor > item.amountMinor }">{{ item.spentMinor > item.amountMinor ? `超出 ¥${formatMoney(item.spentMinor - item.amountMinor)}` : `剩余 ¥${formatMoney(item.amountMinor - item.spentMinor)}` }}</span></div></div>
             </section>
-            <section class="panel budget-form-panel"><div class="panel-heading"><div><h2>设置预算</h2><p>同一月份、同一分类再次保存会更新原预算</p></div></div><form class="budget-form" @submit.prevent="saveBudget"><label>预算类型<select v-model="budgetCategory"><option value="">月度总预算</option><option v-for="name in budgetExpenseCategories" :key="name" :value="name">{{ name }}</option></select></label><label>预算金额（元）<input v-model="budgetAmount" type="number" min="0.01" step="0.01" required placeholder="例如：3000.00" /></label><button class="primary-btn submit-btn" type="submit" :disabled="budgetSaving">{{ budgetSaving ? '保存中…' : '保存预算' }}</button></form><p class="budget-hint">分类预算按对应分类的支出统计；月度总预算统计所有支出。两者可同时设置。</p></section>
+            <section class="panel budget-form-panel"><div class="panel-heading"><div><h2>设置预算</h2><p>同一月份、同一分类再次保存会更新原预算</p></div></div><form class="budget-form" @submit.prevent="saveBudget"><label>预算类型<select v-model="budgetCategoryId"><option value="">月度总预算</option><option v-for="item in expenseCategories" :key="item.id" :value="item.id">{{ item.name }}</option></select></label><label>预算金额（元）<input v-model="budgetAmount" type="number" min="0.01" step="0.01" required placeholder="例如：3000.00" /></label><button class="primary-btn submit-btn" type="submit" :disabled="budgetSaving">{{ budgetSaving ? '保存中…' : '保存预算' }}</button></form><p class="budget-hint">分类预算通过分类 ID 关联；月度总预算统计所有支出。两者可同时设置。</p></section>
+          </div>
+        </template>
+
+        <template v-else-if="route.name === 'categories'">
+          <div class="page-heading"><div><div class="eyebrow">CATEGORY MANAGEMENT</div><h1>分类管理</h1><p>统一管理收入和支出分类，账单与分类预算共用这套分类数据。</p></div></div>
+          <p v-if="pageError" class="form-error page-error">{{ pageError }}</p>
+          <div class="category-management-layout">
+            <section class="panel category-editor"><div class="panel-heading"><div><h2>{{ editingCategoryId ? '编辑分类' : '新增分类' }}</h2><p>分类名称修改后，历史账单和预算会自动显示新名称。</p></div></div>
+              <form class="budget-form" @submit.prevent="saveCategory">
+                <label>分类名称<input v-model="categoryName" maxlength="40" required placeholder="例如：住房缴费" /></label>
+                <label v-if="!editingCategoryId">分类类型<select v-model="categoryType"><option value="expense">支出分类</option><option value="income">收入分类</option></select></label>
+                <button class="primary-btn submit-btn" type="submit" :disabled="categorySaving">{{ categorySaving ? '保存中…' : editingCategoryId ? '保存修改' : '新增分类' }}</button>
+                <button v-if="editingCategoryId" class="category-cancel" type="button" @click="resetCategoryForm">取消编辑</button>
+              </form>
+            </section>
+            <section class="panel category-manager-list"><div class="panel-heading"><div><h2>已有分类</h2><p>{{ categories.length }} 个分类 · 按收支类型管理</p></div></div>
+              <div v-if="categoryLoading" class="empty-state">正在加载分类…</div>
+              <div v-else>
+                <div class="category-group"><h3>支出分类 <span>{{ expenseCategories.length }}</span></h3>
+                  <div v-for="item in expenseCategories" :key="item.id" class="managed-category"><div><strong>{{ item.name }}</strong><small>用于支出账单和分类预算</small></div><div class="row-actions"><button class="row-action" title="编辑分类" @click="editCategory(item)"><Pencil :size="14" /></button><button class="row-action danger" title="删除分类" @click="deleteCategory(item)"><Trash2 :size="14" /></button></div></div>
+                </div>
+                <div class="category-group"><h3>收入分类 <span>{{ incomeCategories.length }}</span></h3>
+                  <div v-for="item in incomeCategories" :key="item.id" class="managed-category"><div><strong>{{ item.name }}</strong><small>用于收入账单</small></div><div class="row-actions"><button class="row-action" title="编辑分类" @click="editCategory(item)"><Pencil :size="14" /></button><button class="row-action danger" title="删除分类" @click="deleteCategory(item)"><Trash2 :size="14" /></button></div></div>
+                </div>
+              </div>
+            </section>
           </div>
         </template>
 
@@ -422,6 +520,6 @@ onMounted(async () => {
       </div>
     </section>
 
-    <div v-if="showAdd" class="modal-backdrop" @click.self="showAdd = false"><form class="add-modal" @submit.prevent="saveEntry"><div class="modal-title"><div><h2>{{ editingId ? '编辑账单' : '记一笔' }}</h2><p>账单将安全保存到你的云端账本。</p></div><button type="button" class="close-btn" @click="showAdd = false">×</button></div><label>收支类型<select v-model="entryType" @change="category = entryType === 'income' ? '其他收入' : '其他支出'"><option value="expense">支出</option><option value="income">收入</option></select></label><label>账单内容<input v-model="note" autofocus maxlength="200" required placeholder="例如：午餐、打车、工资" /></label><label>分类<input v-model="category" maxlength="40" required placeholder="例如：餐饮美食" /></label><label>金额（元）<input v-model="amount" type="number" min="0.01" step="0.01" required placeholder="0.00" /></label><p v-if="pageError" class="form-error">{{ pageError }}</p><button class="primary-btn submit-btn" type="submit" :disabled="saving">{{ saving ? '保存中…' : '保存账单' }}</button></form></div>
+    <div v-if="showAdd" class="modal-backdrop" @click.self="showAdd = false"><form class="add-modal" @submit.prevent="saveEntry"><div class="modal-title"><div><h2>{{ editingId ? '编辑账单' : '记一笔' }}</h2><p>账单将安全保存到你的云端账本。</p></div><button type="button" class="close-btn" @click="showAdd = false">×</button></div><label>收支类型<select v-model="entryType" @change="onEntryTypeChange"><option value="expense">支出</option><option value="income">收入</option></select></label><label>账单内容<input v-model="note" autofocus maxlength="200" required placeholder="例如：午餐、打车、工资" /></label><label>分类<select v-model="entryCategoryId" required><option v-for="item in (entryType === 'expense' ? expenseCategories : incomeCategories)" :key="item.id" :value="item.id">{{ item.name }}</option></select></label><label>金额（元）<input v-model="amount" type="number" min="0.01" step="0.01" required placeholder="0.00" /></label><p v-if="pageError" class="form-error">{{ pageError }}</p><button class="primary-btn submit-btn" type="submit" :disabled="saving">{{ saving ? '保存中…' : '保存账单' }}</button></form></div>
   </main>
 </template>

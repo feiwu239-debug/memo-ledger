@@ -12,6 +12,7 @@ type EntryRow = {
   type: LedgerType
   amount_minor: number
   currency: string
+  category_id: string | null
   category: string | null
   note: string
   occurred_at: string
@@ -123,6 +124,7 @@ function formatEntry(row: EntryRow) {
   return {
     id: row.id,
     title: row.note,
+    categoryId: row.category_id,
     category,
     time,
     amountMinor: row.amount_minor,
@@ -206,6 +208,79 @@ app.post('/api/auth/login', async (c) => {
 app.use('/api/auth/me', authenticate)
 app.get('/api/auth/me', (c) => c.json({ user: { id: c.get('userId'), email: c.get('email') } }))
 
+app.use('/api/categories', authenticate)
+app.use('/api/categories/*', authenticate)
+
+app.get('/api/categories', async (c) => {
+  const type = c.req.query('type')
+  if (type && type !== 'expense' && type !== 'income') return jsonError(c, 400, 'INVALID_TYPE', '分类类型不正确')
+  const rows = await c.env.DB.prepare(`
+    SELECT id, name, type, icon, color, sort_order
+    FROM categories WHERE user_id = ? ${type ? 'AND type = ?' : ''}
+    ORDER BY type, sort_order, name
+  `).bind(...(type ? [c.get('userId'), type] : [c.get('userId')])).all<{
+    id: string; name: string; type: LedgerType; icon: string | null; color: string | null; sort_order: number
+  }>()
+  return c.json({ categories: (rows.results || []).map((row) => ({
+    id: row.id, name: row.name, type: row.type, icon: row.icon, color: row.color, sortOrder: row.sort_order,
+  })) })
+})
+
+app.post('/api/categories', async (c) => {
+  const body = await c.req.json<{ name?: string; type?: LedgerType; icon?: string; color?: string }>().catch(() => ({} as { name?: string; type?: LedgerType; icon?: string; color?: string }))
+  const name = typeof body.name === 'string' ? body.name.trim() : ''
+  const type = body.type
+  if (!name || name.length > 40) return jsonError(c, 400, 'INVALID_NAME', '分类名称不能为空且不能超过 40 个字符')
+  if (type !== 'expense' && type !== 'income') return jsonError(c, 400, 'INVALID_TYPE', '分类类型不正确')
+  const id = crypto.randomUUID()
+  try {
+    await c.env.DB.prepare('INSERT INTO categories (id, user_id, name, type, icon, color) VALUES (?, ?, ?, ?, ?, ?)')
+      .bind(id, c.get('userId'), name, type, body.icon || null, body.color || null).run()
+  } catch (error) {
+    if (error instanceof Error && error.message.includes('UNIQUE constraint failed')) return jsonError(c, 409, 'CATEGORY_EXISTS', '同一收支类型下已存在这个分类')
+    throw error
+  }
+  return c.json({ category: { id, name, type, icon: body.icon || null, color: body.color || null, sortOrder: 0 } }, 201)
+})
+
+app.patch('/api/categories/:id', async (c) => {
+  const body = await c.req.json<{ name?: string; icon?: string | null; color?: string | null; sortOrder?: number }>().catch(() => ({} as { name?: string; icon?: string | null; color?: string | null; sortOrder?: number }))
+  const userId = c.get('userId')
+  const existing = await c.env.DB.prepare('SELECT id, name, type, icon, color, sort_order FROM categories WHERE id = ? AND user_id = ?')
+    .bind(c.req.param('id'), userId).first<{ id: string; name: string; type: LedgerType; icon: string | null; color: string | null; sort_order: number }>()
+  if (!existing) return jsonError(c, 404, 'CATEGORY_NOT_FOUND', '分类不存在')
+  const name = body.name === undefined ? existing.name : typeof body.name === 'string' ? body.name.trim() : ''
+  const sortOrder = body.sortOrder === undefined ? existing.sort_order : body.sortOrder
+  if (!name || name.length > 40) return jsonError(c, 400, 'INVALID_NAME', '分类名称不能为空且不能超过 40 个字符')
+  if (!Number.isInteger(sortOrder) || sortOrder < 0) return jsonError(c, 400, 'INVALID_SORT_ORDER', '排序值不正确')
+  try {
+    await c.env.DB.batch([
+      c.env.DB.prepare('UPDATE categories SET name = ?, icon = ?, color = ?, sort_order = ? WHERE id = ? AND user_id = ?')
+        .bind(name, body.icon === undefined ? existing.icon : body.icon, body.color === undefined ? existing.color : body.color, sortOrder, existing.id, userId),
+      c.env.DB.prepare("UPDATE budgets SET category_name = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE user_id = ? AND category_id = ?")
+        .bind(name, userId, existing.id),
+    ])
+  } catch (error) {
+    if (error instanceof Error && error.message.includes('UNIQUE constraint failed')) return jsonError(c, 409, 'CATEGORY_EXISTS', '同一收支类型下已存在这个分类')
+    throw error
+  }
+  return c.json({ category: { id: existing.id, name, type: existing.type, icon: body.icon === undefined ? existing.icon : body.icon, color: body.color === undefined ? existing.color : body.color, sortOrder } })
+})
+
+app.delete('/api/categories/:id', async (c) => {
+  const userId = c.get('userId')
+  const id = c.req.param('id')
+  const existing = await c.env.DB.prepare('SELECT id FROM categories WHERE id = ? AND user_id = ?').bind(id, userId).first<{ id: string }>()
+  if (!existing) return jsonError(c, 404, 'CATEGORY_NOT_FOUND', '分类不存在')
+  const [entriesUsing, budgetsUsing] = await Promise.all([
+    c.env.DB.prepare('SELECT COUNT(*) AS count FROM ledger_entries WHERE user_id = ? AND category_id = ?').bind(userId, id).first<{ count: number }>(),
+    c.env.DB.prepare('SELECT COUNT(*) AS count FROM budgets WHERE user_id = ? AND category_id = ?').bind(userId, id).first<{ count: number }>(),
+  ])
+  if ((entriesUsing?.count || 0) > 0 || (budgetsUsing?.count || 0) > 0) return jsonError(c, 409, 'CATEGORY_IN_USE', '该分类已被账单或预算使用，请先调整关联数据')
+  await c.env.DB.prepare('DELETE FROM categories WHERE id = ? AND user_id = ?').bind(id, userId).run()
+  return c.json({ ok: true })
+})
+
 app.use('/api/entries', authenticate)
 app.use('/api/entries/*', authenticate)
 
@@ -213,7 +288,7 @@ app.get('/api/entries', async (c) => {
   const requestedLimit = Number(c.req.query('limit') || 100)
   const limit = Number.isFinite(requestedLimit) ? Math.min(Math.max(Math.trunc(requestedLimit), 1), 200) : 100
   const rows = await c.env.DB.prepare(`
-    SELECT e.id, e.type, e.amount_minor, e.currency, e.note, e.occurred_at, e.created_at, e.updated_at, c.name AS category
+    SELECT e.id, e.type, e.amount_minor, e.currency, e.category_id, e.note, e.occurred_at, e.created_at, e.updated_at, c.name AS category
     FROM ledger_entries e
     LEFT JOIN categories c ON c.id = e.category_id AND c.user_id = e.user_id
     WHERE e.user_id = ? AND e.deleted_at IS NULL
@@ -223,7 +298,7 @@ app.get('/api/entries', async (c) => {
 })
 
 app.post('/api/entries', async (c) => {
-  const body = await c.req.json<{ title?: string; category?: string; amountMinor?: number; type?: LedgerType; currency?: string; occurredAt?: string }>().catch(() => ({} as { title?: string; category?: string; amountMinor?: number; type?: LedgerType; currency?: string; occurredAt?: string }))
+  const body = await c.req.json<{ title?: string; category?: string; categoryId?: string; amountMinor?: number; type?: LedgerType; currency?: string; occurredAt?: string }>().catch(() => ({} as { title?: string; category?: string; categoryId?: string; amountMinor?: number; type?: LedgerType; currency?: string; occurredAt?: string }))
   const title = typeof body.title === 'string' ? body.title.trim() : ''
   const amountMinor = body.amountMinor
   const type = body.type
@@ -238,12 +313,18 @@ app.post('/api/entries', async (c) => {
   if (categoryName.length > 40) return jsonError(c, 400, 'INVALID_CATEGORY', '分类名称不能超过 40 个字符')
 
   const userId = c.get('userId')
-  const categoryId = await resolveCategoryId(c.env.DB, userId, categoryName, type)
+  let categoryId = body.categoryId || ''
+  if (categoryId) {
+    const selected = await c.env.DB.prepare('SELECT id FROM categories WHERE id = ? AND user_id = ? AND type = ?').bind(categoryId, userId, type).first<{ id: string }>()
+    if (!selected) return jsonError(c, 400, 'CATEGORY_NOT_FOUND', '请选择当前收支类型下的有效分类')
+  } else {
+    categoryId = await resolveCategoryId(c.env.DB, userId, categoryName, type)
+  }
   const id = crypto.randomUUID()
   await c.env.DB.prepare('INSERT INTO ledger_entries (id, user_id, type, amount_minor, currency, category_id, note, occurred_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
     .bind(id, userId, type, amountMinor, currency, categoryId, title, new Date(occurredAt).toISOString()).run()
   const row = await c.env.DB.prepare(`
-    SELECT e.id, e.type, e.amount_minor, e.currency, e.note, e.occurred_at, e.created_at, e.updated_at, c.name AS category
+    SELECT e.id, e.type, e.amount_minor, e.currency, e.category_id, e.note, e.occurred_at, e.created_at, e.updated_at, c.name AS category
     FROM ledger_entries e LEFT JOIN categories c ON c.id = e.category_id AND c.user_id = e.user_id
     WHERE e.id = ? AND e.user_id = ?
   `).bind(id, userId).first<EntryRow>()
@@ -256,7 +337,7 @@ app.patch('/api/entries/:id', async (c) => {
   const existing = await c.env.DB.prepare('SELECT id, type, amount_minor, note, occurred_at, category_id FROM ledger_entries WHERE id = ? AND user_id = ? AND deleted_at IS NULL')
     .bind(id, userId).first<{ id: string; type: LedgerType; amount_minor: number; note: string; occurred_at: string; category_id: string | null }>()
   if (!existing) return jsonError(c, 404, 'ENTRY_NOT_FOUND', '账单不存在')
-  const body = await c.req.json<{ title?: string; category?: string; amountMinor?: number; type?: LedgerType; occurredAt?: string }>().catch(() => ({} as { title?: string; category?: string; amountMinor?: number; type?: LedgerType; occurredAt?: string }))
+  const body = await c.req.json<{ title?: string; category?: string; categoryId?: string; amountMinor?: number; type?: LedgerType; occurredAt?: string }>().catch(() => ({} as { title?: string; category?: string; categoryId?: string; amountMinor?: number; type?: LedgerType; occurredAt?: string }))
   const title = body.title === undefined ? existing.note : typeof body.title === 'string' ? body.title.trim() : ''
   const amountMinor = body.amountMinor === undefined ? existing.amount_minor : body.amountMinor
   const type = body.type || existing.type
@@ -266,7 +347,11 @@ app.patch('/api/entries/:id', async (c) => {
   if (type !== 'expense' && type !== 'income') return jsonError(c, 400, 'INVALID_TYPE', '账单类型不正确')
   if (!Number.isFinite(Date.parse(occurredAt))) return jsonError(c, 400, 'INVALID_DATE', '账单时间不正确')
   let categoryId = existing.category_id
-  if (body.category !== undefined || type !== existing.type) {
+  if (body.categoryId !== undefined) {
+    const selected = await c.env.DB.prepare('SELECT id FROM categories WHERE id = ? AND user_id = ? AND type = ?').bind(body.categoryId, userId, type).first<{ id: string }>()
+    if (!selected) return jsonError(c, 400, 'CATEGORY_NOT_FOUND', '请选择当前收支类型下的有效分类')
+    categoryId = selected.id
+  } else if (body.category !== undefined || type !== existing.type) {
     const categoryName = (typeof body.category === 'string' ? body.category.trim() : '') || (type === 'income' ? '其他收入' : '其他支出')
     if (categoryName.length > 40) return jsonError(c, 400, 'INVALID_CATEGORY', '分类名称不能超过 40 个字符')
     categoryId = await resolveCategoryId(c.env.DB, userId, categoryName, type)
@@ -274,7 +359,7 @@ app.patch('/api/entries/:id', async (c) => {
   await c.env.DB.prepare('UPDATE ledger_entries SET type = ?, amount_minor = ?, category_id = ?, note = ?, occurred_at = ?, updated_at = strftime(\'%Y-%m-%dT%H:%M:%fZ\',\'now\') WHERE id = ? AND user_id = ?')
     .bind(type, amountMinor, categoryId, title, new Date(occurredAt).toISOString(), id, userId).run()
   const row = await c.env.DB.prepare(`
-    SELECT e.id, e.type, e.amount_minor, e.currency, e.note, e.occurred_at, e.created_at, e.updated_at, c.name AS category
+    SELECT e.id, e.type, e.amount_minor, e.currency, e.category_id, e.note, e.occurred_at, e.created_at, e.updated_at, c.name AS category
     FROM ledger_entries e LEFT JOIN categories c ON c.id = e.category_id AND c.user_id = e.user_id
     WHERE e.id = ? AND e.user_id = ?
   `).bind(id, userId).first<EntryRow>()
@@ -295,47 +380,54 @@ app.get('/api/budgets', async (c) => {
   const month = c.req.query('month') || ''
   if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) return jsonError(c, 400, 'INVALID_MONTH', '月份格式应为 YYYY-MM')
   const rows = await c.env.DB.prepare(`
-    SELECT b.id, b.month, b.category_name, b.amount_minor,
+    SELECT b.id, b.month, b.category_id, bc.name AS category_name, b.amount_minor,
       COALESCE(SUM(e.amount_minor), 0) AS spent_minor
     FROM budgets b
     LEFT JOIN ledger_entries e ON e.user_id = b.user_id
       AND e.type = 'expense' AND e.deleted_at IS NULL AND substr(e.occurred_at, 1, 7) = b.month
-      AND (b.category_name = '' OR e.category_id IN (
-        SELECT id FROM categories WHERE user_id = b.user_id AND name = b.category_name AND type = 'expense'
-      ))
+      AND (b.category_id IS NULL OR e.category_id = b.category_id)
+    LEFT JOIN categories bc ON bc.id = b.category_id AND bc.user_id = b.user_id
     WHERE b.user_id = ? AND b.month = ?
     GROUP BY b.id
     ORDER BY CASE WHEN b.category_name = '' THEN 0 ELSE 1 END, b.category_name
-  `).bind(c.get('userId'), month).all<{ id: string; month: string; category_name: string; amount_minor: number; spent_minor: number }>()
+  `).bind(c.get('userId'), month).all<{ id: string; month: string; category_id: string | null; category_name: string; amount_minor: number; spent_minor: number }>()
   return c.json({ budgets: (rows.results || []).map((row) => ({
-    id: row.id, month: row.month, category: row.category_name || null,
+    id: row.id, month: row.month, categoryId: row.category_id, category: row.category_name || null,
     amountMinor: row.amount_minor, spentMinor: row.spent_minor,
   })) })
 })
 
 app.put('/api/budgets', async (c) => {
-  const body = await c.req.json<{ month?: string; category?: string | null; amountMinor?: number }>().catch(() => ({} as { month?: string; category?: string | null; amountMinor?: number }))
+  const body = await c.req.json<{ month?: string; category?: string | null; categoryId?: string | null; amountMinor?: number }>().catch(() => ({} as { month?: string; category?: string | null; categoryId?: string | null; amountMinor?: number }))
   const month = typeof body.month === 'string' ? body.month : ''
-  const category = typeof body.category === 'string' ? body.category.trim() : ''
+  let categoryId = typeof body.categoryId === 'string' ? body.categoryId : ''
+  let category = typeof body.category === 'string' ? body.category.trim() : ''
   const amountMinor = body.amountMinor
   if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) return jsonError(c, 400, 'INVALID_MONTH', '月份格式应为 YYYY-MM')
   if (category.length > 40) return jsonError(c, 400, 'INVALID_CATEGORY', '分类名称不能超过 40 个字符')
   if (!Number.isSafeInteger(amountMinor) || !amountMinor || amountMinor < 1 || amountMinor > 1_000_000_000_000) return jsonError(c, 400, 'INVALID_AMOUNT', '预算金额必须为有效的正整数分')
   const userId = c.get('userId')
-  if (category) {
-    const exists = await c.env.DB.prepare("SELECT id FROM categories WHERE user_id = ? AND name = ? AND type = 'expense' LIMIT 1")
-      .bind(userId, category).first<{ id: string }>()
+  if (categoryId) {
+    const selected = await c.env.DB.prepare("SELECT id, name FROM categories WHERE id = ? AND user_id = ? AND type = 'expense' LIMIT 1")
+      .bind(categoryId, userId).first<{ id: string; name: string }>()
+    if (!selected) return jsonError(c, 400, 'CATEGORY_NOT_FOUND', '请选择已有的支出分类')
+    category = selected.name
+  } else if (category) {
+    const exists = await c.env.DB.prepare("SELECT id, name FROM categories WHERE user_id = ? AND name = ? AND type = 'expense' LIMIT 1")
+      .bind(userId, category).first<{ id: string; name: string }>()
     if (!exists) return jsonError(c, 400, 'CATEGORY_NOT_FOUND', '请选择已有的支出分类')
+    categoryId = exists.id
   }
   const id = crypto.randomUUID()
   await c.env.DB.prepare(`
-    INSERT INTO budgets (id, user_id, month, category_name, amount_minor) VALUES (?, ?, ?, ?, ?)
+    INSERT INTO budgets (id, user_id, month, category_name, category_id, amount_minor) VALUES (?, ?, ?, ?, ?, ?)
     ON CONFLICT(user_id, month, category_name) DO UPDATE SET
+      category_id = excluded.category_id,
       amount_minor = excluded.amount_minor, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
-  `).bind(id, userId, month, category, amountMinor).run()
-  const budget = await c.env.DB.prepare('SELECT id, month, category_name, amount_minor FROM budgets WHERE user_id = ? AND month = ? AND category_name = ?')
-    .bind(userId, month, category).first<{ id: string; month: string; category_name: string; amount_minor: number }>()
-  return c.json({ budget: budget ? { id: budget.id, month: budget.month, category: budget.category_name || null, amountMinor: budget.amount_minor } : null })
+  `).bind(id, userId, month, category, categoryId || null, amountMinor).run()
+  const budget = await c.env.DB.prepare('SELECT id, month, category_id, category_name, amount_minor FROM budgets WHERE user_id = ? AND month = ? AND category_name = ?')
+    .bind(userId, month, category).first<{ id: string; month: string; category_id: string | null; category_name: string; amount_minor: number }>()
+  return c.json({ budget: budget ? { id: budget.id, month: budget.month, categoryId: budget.category_id, category: budget.category_name || null, amountMinor: budget.amount_minor } : null })
 })
 
 app.delete('/api/budgets/:id', async (c) => {
