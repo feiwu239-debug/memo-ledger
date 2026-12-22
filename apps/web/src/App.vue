@@ -1,5 +1,6 @@
 ﻿<script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
+import { RouterLink, useRoute } from 'vue-router'
 import { Wallet, TrendingDown, TrendingUp, Plus, Search, CalendarDays, Sparkles, ArrowUpRight, Coffee, Car, ShoppingBag, Utensils, MoreHorizontal, Pencil, Trash2, LogOut } from 'lucide-vue-next'
 
 type LedgerEntry = {
@@ -15,6 +16,16 @@ type LedgerEntry = {
 }
 
 const monthLabel = new Intl.DateTimeFormat('zh-CN', { year: 'numeric', month: 'long' }).format(new Date())
+const route = useRoute()
+const pageTitles: Record<string, string> = {
+  dashboard: '总览',
+  entries: '账单明细',
+  analytics: '统计分析',
+  budgets: '预算管理',
+  accounts: '账户管理',
+  categories: '分类管理',
+}
+const currentPageTitle = computed(() => pageTitles[String(route.name)] || '总览')
 const iconMap = { utensils: Utensils, car: Car, coffee: Coffee, shopping: ShoppingBag, income: TrendingUp, other: MoreHorizontal }
 const API_BASE = import.meta.env.VITE_API_BASE_URL || '/api'
 const TOKEN_KEY = 'memo-ledger.auth-token.v1'
@@ -182,19 +193,20 @@ onMounted(async () => {
     <aside class="sidebar">
       <div class="brand"><div class="brand-mark"><Wallet :size="21" /></div><span>Memo<span class="brand-light">Ledger</span></span></div>
       <div class="side-label">工作台</div>
-      <a class="nav-item active"><span class="nav-dot">◈</span> 总览</a>
-      <a class="nav-item"><span>↕</span> 账单明细</a>
-      <a class="nav-item"><span>▦</span> 统计分析</a>
-      <a class="nav-item"><span>◎</span> 预算管理</a>
+      <RouterLink :to="{ name: 'dashboard' }" class="nav-item" :class="{ active: route.name === 'dashboard' }"><span>◈</span> 总览</RouterLink>
+      <RouterLink :to="{ name: 'entries' }" class="nav-item" :class="{ active: route.name === 'entries' }"><span>↕</span> 账单明细</RouterLink>
+      <RouterLink :to="{ name: 'analytics' }" class="nav-item" :class="{ active: route.name === 'analytics' }"><span>▦</span> 统计分析</RouterLink>
+      <RouterLink :to="{ name: 'budgets' }" class="nav-item" :class="{ active: route.name === 'budgets' }"><span>◎</span> 预算管理</RouterLink>
       <div class="side-label second">管理</div>
-      <a class="nav-item"><span>▤</span> 账户管理</a>
-      <a class="nav-item"><span>⌘</span> 分类管理</a>
+      <RouterLink :to="{ name: 'accounts' }" class="nav-item" :class="{ active: route.name === 'accounts' }"><span>▤</span> 账户管理</RouterLink>
+      <RouterLink :to="{ name: 'categories' }" class="nav-item" :class="{ active: route.name === 'categories' }"><span>⌘</span> 分类管理</RouterLink>
       <div class="sidebar-bottom"><div class="avatar">M</div><div><strong>我的账本</strong><small>个人空间</small></div><MoreHorizontal :size="18" /></div>
     </aside>
 
     <section class="main-area">
-      <header class="topbar"><div class="breadcrumb">工作台 <span>/</span> 总览</div><div class="top-actions"><button class="icon-btn"><Search :size="18" /></button><button class="date-btn"><CalendarDays :size="16" /> {{ monthLabel }}</button><span class="user-email">{{ userEmail }}</span><button class="icon-btn" title="退出登录" @click="logout"><LogOut :size="17" /></button></div></header>
+      <header class="topbar"><div class="breadcrumb">工作台 <span>/</span> {{ currentPageTitle }}</div><div class="top-actions"><button class="icon-btn"><Search :size="18" /></button><button class="date-btn"><CalendarDays :size="16" /> {{ monthLabel }}</button><span class="user-email">{{ userEmail }}</span><button class="icon-btn" title="退出登录" @click="logout"><LogOut :size="17" /></button></div></header>
       <div class="content">
+        <template v-if="route.name === 'dashboard'">
         <div class="welcome-row"><div><div class="eyebrow">YOUR FINANCIAL OVERVIEW</div><h1>早上好，今天也要好好记账 <span>✦</span></h1><p>每一笔记录，都是更了解自己的开始。</p></div><button class="primary-btn" @click="openCreate"><Plus :size="18" /> 记一笔</button></div>
         <p v-if="pageError" class="form-error page-error">{{ pageError }}</p>
 
@@ -213,6 +225,22 @@ onMounted(async () => {
         <section class="panel transactions"><div class="panel-heading"><div><h2>最近账单</h2><p>记录生活中的每一笔收支</p></div><button class="more-link">全部账单 <ArrowUpRight :size="14" /></button></div><div class="table-head"><span>账单信息</span><span>分类</span><span>时间</span><span class="align-right">金额 / 操作</span></div><div v-for="item in entries" :key="item.id" class="transaction-row"><div class="transaction-title"><span class="transaction-icon" :class="item.color"><component :is="iconMap[item.iconKey]" :size="17" /></span><strong>{{ item.title }}</strong></div><span class="muted">{{ item.category }}</span><span class="muted">{{ item.time }}</span><div class="row-actions"><strong class="amount" :class="{ positive: item.type === 'income' }">{{ item.type === 'income' ? '+' : '-' }}¥{{ formatMoney(item.amountMinor) }}</strong><button class="row-action" title="编辑账单" @click="openEdit(item)"><Pencil :size="14" /></button><button class="row-action danger" title="删除账单" @click="deleteEntry(item.id)"><Trash2 :size="14" /></button></div></div><div v-if="entries.length === 0" class="empty-state">还没有账单，点击右上角「记一笔」开始记录。</div></section>
         <div class="ai-tip"><div class="ai-icon"><Sparkles :size="19" /></div><div><strong>试试 AI 智能记账</strong><p>输入「午餐花了 35 元」，AI 帮你自动整理账单信息。</p></div><button @click="openCreate">立即体验 <ArrowUpRight :size="15" /></button></div>
         <footer>MemoLedger <span>·</span> 让每一笔收支都清晰可见</footer>
+        </template>
+
+        <template v-else-if="route.name === 'entries'">
+          <div class="page-heading"><div><div class="eyebrow">TRANSACTION HISTORY</div><h1>账单明细</h1><p>查看和管理你的全部收入与支出记录。</p></div><button class="primary-btn" @click="openCreate"><Plus :size="18" /> 记一笔</button></div>
+          <p v-if="pageError" class="form-error page-error">{{ pageError }}</p>
+          <section class="panel transactions entries-panel">
+            <div class="entries-summary"><span>共 {{ entries.length }} 笔记录</span><strong>本月支出 ¥{{ formatMoney(totalExpenseMinor) }}</strong></div>
+            <div class="table-head"><span>账单信息</span><span>分类</span><span>时间</span><span class="align-right">金额 / 操作</span></div>
+            <div v-for="item in entries" :key="item.id" class="transaction-row"><div class="transaction-title"><span class="transaction-icon" :class="item.color"><component :is="iconMap[item.iconKey]" :size="17" /></span><strong>{{ item.title }}</strong></div><span class="muted">{{ item.category }}</span><span class="muted">{{ item.time }}</span><div class="row-actions"><strong class="amount" :class="{ positive: item.type === 'income' }">{{ item.type === 'income' ? '+' : '-' }}¥{{ formatMoney(item.amountMinor) }}</strong><button class="row-action" title="编辑账单" @click="openEdit(item)"><Pencil :size="14" /></button><button class="row-action danger" title="删除账单" @click="deleteEntry(item.id)"><Trash2 :size="14" /></button></div></div>
+            <div v-if="entries.length === 0" class="empty-state">还没有账单，点击右上角「记一笔」开始记录。</div>
+          </section>
+        </template>
+
+        <template v-else>
+          <section class="coming-soon panel"><div class="coming-icon"><Sparkles :size="24" /></div><div class="eyebrow">COMING SOON</div><h1>{{ currentPageTitle }}</h1><p>这个模块正在规划中，后续会逐步开放。你的账单数据已经安全保存在云端。</p><RouterLink :to="{ name: 'dashboard' }" class="back-link">返回总览</RouterLink></section>
+        </template>
       </div>
     </section>
 
