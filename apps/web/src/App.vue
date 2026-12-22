@@ -8,6 +8,8 @@ type LedgerEntry = {
   title: string
   categoryId: string | null
   category: string
+  accountId: string | null
+  account: string
   time: string
   amountMinor: number
   type: 'expense' | 'income'
@@ -16,6 +18,8 @@ type LedgerEntry = {
   occurredAt: string
 }
 type LedgerCategory = { id: string; name: string; type: 'expense' | 'income'; icon: string | null; color: string | null; sortOrder: number }
+type AccountType = 'cash' | 'bank' | 'e_wallet' | 'other'
+type LedgerAccount = { id: string; name: string; type: AccountType; openingBalanceMinor: number; balanceMinor: number; icon?: string | null; color?: string | null; sortOrder?: number; isArchived: boolean; entryCount: number }
 
 const monthLabel = new Intl.DateTimeFormat('zh-CN', { year: 'numeric', month: 'long' }).format(new Date())
 const route = useRoute()
@@ -34,6 +38,7 @@ const TOKEN_KEY = 'memo-ledger.auth-token.v1'
 const today = new Date()
 const entries = ref<LedgerEntry[]>([])
 const categories = ref<LedgerCategory[]>([])
+const accounts = ref<LedgerAccount[]>([])
 const entryKeyword = ref('')
 const entryTypeFilter = ref<'all' | 'expense' | 'income'>('all')
 const entryCategoryFilter = ref('all')
@@ -59,6 +64,7 @@ const showAdd = ref(false)
 const note = ref('')
 const amount = ref('')
 const entryCategoryId = ref('')
+const entryAccountId = ref('')
 const entryType = ref<'expense' | 'income'>('expense')
 const editingId = ref<string | null>(null)
 const categoryName = ref('')
@@ -66,6 +72,12 @@ const categoryType = ref<'expense' | 'income'>('expense')
 const editingCategoryId = ref<string | null>(null)
 const categorySaving = ref(false)
 const categoryLoading = ref(false)
+const accountName = ref('')
+const accountType = ref<AccountType>('cash')
+const accountOpeningBalance = ref('0')
+const editingAccountId = ref<string | null>(null)
+const accountSaving = ref(false)
+const accountLoading = ref(false)
 const monthEntries = computed(() => entries.value.filter((item) => {
   const date = new Date(item.occurredAt)
   return date.getFullYear() === today.getFullYear() && date.getMonth() === today.getMonth()
@@ -78,7 +90,7 @@ const entryCategories = computed(() => [...new Set(entries.value.map((item) => i
 const filteredEntries = computed(() => {
   const keyword = entryKeyword.value.trim().toLocaleLowerCase()
   return entries.value.filter((item) => {
-    const matchesKeyword = !keyword || `${item.title} ${item.category}`.toLocaleLowerCase().includes(keyword)
+    const matchesKeyword = !keyword || `${item.title} ${item.category} ${item.account}`.toLocaleLowerCase().includes(keyword)
     const matchesType = entryTypeFilter.value === 'all' || item.type === entryTypeFilter.value
     const matchesCategory = entryCategoryFilter.value === 'all' || item.category === entryCategoryFilter.value
     return matchesKeyword && matchesType && matchesCategory
@@ -123,6 +135,9 @@ const analyticsMonthOptions = computed(() => Array.from({ length: 12 }, (_, inde
 const budgetMonthOptions = analyticsMonthOptions
 const expenseCategories = computed(() => categories.value.filter((item) => item.type === 'expense'))
 const incomeCategories = computed(() => categories.value.filter((item) => item.type === 'income'))
+const activeAccounts = computed(() => accounts.value.filter((item) => !item.isArchived))
+const entryAccountOptions = computed(() => accounts.value.filter((item) => !item.isArchived || item.id === entryAccountId.value))
+const totalAccountBalanceMinor = computed(() => accounts.value.filter((item) => !item.isArchived).reduce((sum, item) => sum + item.balanceMinor, 0))
 const overallBudget = computed(() => budgets.value.find((item) => !item.category))
 const budgetTotalMinor = computed(() => overallBudget.value?.amountMinor ?? budgets.value.reduce((sum, item) => sum + item.amountMinor, 0))
 const budgetSpentMinor = computed(() => overallBudget.value?.spentMinor ?? budgets.value.reduce((sum, item) => sum + item.spentMinor, 0))
@@ -158,6 +173,16 @@ async function loadCategories() {
   }
 }
 
+async function loadAccounts() {
+  accountLoading.value = true
+  try {
+    const result = await apiRequest<{ accounts: LedgerAccount[] }>('/accounts')
+    accounts.value = result.accounts
+  } finally {
+    accountLoading.value = false
+  }
+}
+
 async function loadBudgets() {
   budgetLoading.value = true
   try {
@@ -171,7 +196,7 @@ async function loadBudgets() {
 }
 
 async function refreshLedgerData() {
-  await Promise.all([loadEntries(), loadBudgets()])
+  await Promise.all([loadEntries(), loadBudgets(), loadAccounts()])
 }
 
 async function saveBudget() {
@@ -218,6 +243,7 @@ async function submitAuth() {
     authPassword.value = ''
     await loadEntries()
     await loadCategories()
+    await loadAccounts()
     await loadBudgets()
     isAuthenticated.value = true
   } catch (error) {
@@ -234,6 +260,7 @@ function logout() {
   isAuthenticated.value = false
   entries.value = []
   categories.value = []
+  accounts.value = []
   budgets.value = []
   localStorage.removeItem(TOKEN_KEY)
 }
@@ -244,6 +271,7 @@ function openCreate() {
   amount.value = ''
   entryType.value = 'expense'
   entryCategoryId.value = categories.value.find((item) => item.type === 'expense' && item.name === '其他支出')?.id || expenseCategories.value[0]?.id || ''
+  entryAccountId.value = activeAccounts.value[0]?.id || ''
   pageError.value = ''
   showAdd.value = true
 }
@@ -254,6 +282,7 @@ function openEdit(item: LedgerEntry) {
   amount.value = (item.amountMinor / 100).toFixed(2)
   entryType.value = item.type
   entryCategoryId.value = item.categoryId || categories.value.find((candidate) => candidate.type === item.type && candidate.name === item.category)?.id || ''
+  entryAccountId.value = item.accountId || activeAccounts.value[0]?.id || ''
   pageError.value = ''
   showAdd.value = true
 }
@@ -272,11 +301,11 @@ async function saveEntry() {
   saving.value = true
   pageError.value = ''
   try {
-    if (!entryCategoryId.value) {
-      pageError.value = '请先创建并选择一个分类'
+    if (!entryCategoryId.value || !entryAccountId.value) {
+      pageError.value = '请先选择分类和资金账户'
       return
     }
-    const payload = { title: note.value.trim(), categoryId: entryCategoryId.value, amountMinor: Math.round(value * 100), type: entryType.value }
+    const payload = { title: note.value.trim(), categoryId: entryCategoryId.value, accountId: entryAccountId.value, amountMinor: Math.round(value * 100), type: entryType.value }
     if (editingId.value) {
       await apiRequest(`/entries/${editingId.value}`, { method: 'PATCH', body: JSON.stringify(payload) })
     } else {
@@ -299,6 +328,70 @@ async function deleteEntry(id: string) {
     await refreshLedgerData()
   } catch (error) {
     pageError.value = error instanceof Error ? error.message : '删除失败，请重试'
+  }
+}
+
+function accountTypeLabel(type: AccountType) {
+  return ({ cash: '现金', bank: '银行卡', e_wallet: '电子钱包', other: '其他' })[type]
+}
+
+function resetAccountForm() {
+  editingAccountId.value = null
+  accountName.value = ''
+  accountType.value = 'cash'
+  accountOpeningBalance.value = '0'
+}
+
+function editAccount(item: LedgerAccount) {
+  editingAccountId.value = item.id
+  accountName.value = item.name
+  accountType.value = item.type
+  accountOpeningBalance.value = (item.openingBalanceMinor / 100).toFixed(2)
+}
+
+async function saveAccount() {
+  const name = accountName.value.trim()
+  const openingBalance = Number(accountOpeningBalance.value)
+  if (!name) { pageError.value = '请输入账户名称'; return }
+  if (!Number.isFinite(openingBalance) || openingBalance < 0) { pageError.value = '期初余额不能小于 0'; return }
+  accountSaving.value = true
+  pageError.value = ''
+  try {
+    const payload = { name, type: accountType.value, openingBalanceMinor: Math.round(openingBalance * 100) }
+    if (editingAccountId.value) {
+      await apiRequest(`/accounts/${editingAccountId.value}`, { method: 'PATCH', body: JSON.stringify(payload) })
+    } else {
+      await apiRequest('/accounts', { method: 'POST', body: JSON.stringify(payload) })
+    }
+    resetAccountForm()
+    await loadAccounts()
+  } catch (error) {
+    pageError.value = error instanceof Error ? error.message : '账户保存失败'
+  } finally {
+    accountSaving.value = false
+  }
+}
+
+async function toggleAccountArchive(item: LedgerAccount) {
+  const action = item.isArchived ? '恢复启用' : '归档'
+  if (!window.confirm(`确定${action}账户「${item.name}」吗？`)) return
+  pageError.value = ''
+  try {
+    await apiRequest(`/accounts/${item.id}`, { method: 'PATCH', body: JSON.stringify({ isArchived: !item.isArchived }) })
+    await loadAccounts()
+  } catch (error) {
+    pageError.value = error instanceof Error ? error.message : `账户${action}失败`
+  }
+}
+
+async function deleteAccount(item: LedgerAccount) {
+  if (!window.confirm(`确定删除账户「${item.name}」吗？仅没有关联账单的账户可以删除。`)) return
+  pageError.value = ''
+  try {
+    await apiRequest(`/accounts/${item.id}`, { method: 'DELETE' })
+    await loadAccounts()
+  } catch (error) {
+    pageError.value = error instanceof Error ? error.message : '账户删除失败'
   }
 }
 
@@ -349,6 +442,9 @@ watch(() => route.name, (name, previousName) => {
   if (name === 'budgets' && previousName !== 'budgets' && isAuthenticated.value) {
     void loadBudgets()
   }
+  if (name === 'accounts' && previousName !== 'accounts' && isAuthenticated.value) {
+    void loadAccounts()
+  }
 })
 
 onMounted(async () => {
@@ -358,6 +454,7 @@ onMounted(async () => {
     userEmail.value = result.user.email
     await loadEntries()
     await loadCategories()
+    await loadAccounts()
     await loadBudgets()
     isAuthenticated.value = true
   } catch (error) {
@@ -416,7 +513,7 @@ onMounted(async () => {
           <section class="panel category-panel"><div class="panel-heading"><div><h2>支出分类</h2><p>了解钱都花在哪里</p></div><button class="more-link">查看全部 <ArrowUpRight :size="14" /></button></div><div class="donut-wrap"><div class="donut"><div class="donut-center"><strong>¥{{ formatMoney(totalExpenseMinor) }}</strong><small>总支出</small></div></div></div><div class="category-list"><div v-for="category in [...new Set(monthEntries.filter(item => item.type === 'expense').map(item => item.category))]" :key="category"><i class="cat-dot food"></i><span>{{ category }}</span><strong>¥{{ formatMoney(monthEntries.filter(item => item.type === 'expense' && item.category === category).reduce((sum, item) => sum + item.amountMinor, 0)) }}</strong><small>{{ totalExpenseMinor ? (monthEntries.filter(item => item.type === 'expense' && item.category === category).reduce((sum, item) => sum + item.amountMinor, 0) / totalExpenseMinor * 100).toFixed(1) : '0.0' }}%</small></div></div></section>
         </div>
 
-        <section class="panel transactions"><div class="panel-heading"><div><h2>最近账单</h2><p>记录生活中的每一笔收支</p></div><button class="more-link">全部账单 <ArrowUpRight :size="14" /></button></div><div class="table-head"><span>账单信息</span><span>分类</span><span>时间</span><span class="align-right">金额 / 操作</span></div><div v-for="item in entries" :key="item.id" class="transaction-row"><div class="transaction-title"><span class="transaction-icon" :class="item.color"><component :is="iconMap[item.iconKey]" :size="17" /></span><strong>{{ item.title }}</strong></div><span class="muted">{{ item.category }}</span><span class="muted">{{ item.time }}</span><div class="row-actions"><strong class="amount" :class="{ positive: item.type === 'income' }">{{ item.type === 'income' ? '+' : '-' }}¥{{ formatMoney(item.amountMinor) }}</strong><button class="row-action" title="编辑账单" @click="openEdit(item)"><Pencil :size="14" /></button><button class="row-action danger" title="删除账单" @click="deleteEntry(item.id)"><Trash2 :size="14" /></button></div></div><div v-if="entries.length === 0" class="empty-state">还没有账单，点击右上角「记一笔」开始记录。</div></section>
+        <section class="panel transactions"><div class="panel-heading"><div><h2>最近账单</h2><p>记录生活中的每一笔收支</p></div><button class="more-link">全部账单 <ArrowUpRight :size="14" /></button></div><div class="table-head"><span>账单信息</span><span>分类 / 账户</span><span>时间</span><span class="align-right">金额 / 操作</span></div><div v-for="item in entries" :key="item.id" class="transaction-row"><div class="transaction-title"><span class="transaction-icon" :class="item.color"><component :is="iconMap[item.iconKey]" :size="17" /></span><strong>{{ item.title }}</strong></div><span class="muted category-account-cell">{{ item.category }}<small>{{ item.account }}</small></span><span class="muted">{{ item.time }}</span><div class="row-actions"><strong class="amount" :class="{ positive: item.type === 'income' }">{{ item.type === 'income' ? '+' : '-' }}¥{{ formatMoney(item.amountMinor) }}</strong><button class="row-action" title="编辑账单" @click="openEdit(item)"><Pencil :size="14" /></button><button class="row-action danger" title="删除账单" @click="deleteEntry(item.id)"><Trash2 :size="14" /></button></div></div><div v-if="entries.length === 0" class="empty-state">还没有账单，点击右上角「记一笔」开始记录。</div></section>
         <div class="ai-tip"><div class="ai-icon"><Sparkles :size="19" /></div><div><strong>试试 AI 智能记账</strong><p>输入「午餐花了 35 元」，AI 帮你自动整理账单信息。</p></div><button @click="openCreate">立即体验 <ArrowUpRight :size="15" /></button></div>
         <footer>MemoLedger <span>·</span> 让每一笔收支都清晰可见</footer>
         </template>
@@ -432,8 +529,8 @@ onMounted(async () => {
               <select v-model="entryCategoryFilter" aria-label="账单分类"><option value="all">全部分类</option><option v-for="item in entryCategories" :key="item" :value="item">{{ item }}</option></select>
               <button v-if="entryKeyword || entryTypeFilter !== 'all' || entryCategoryFilter !== 'all'" class="clear-filters" @click="entryKeyword = ''; entryTypeFilter = 'all'; entryCategoryFilter = 'all'">清空筛选</button>
             </div>
-            <div class="table-head"><span>账单信息</span><span>分类</span><span>时间</span><span class="align-right">金额 / 操作</span></div>
-            <div v-for="item in filteredEntries" :key="item.id" class="transaction-row"><div class="transaction-title"><span class="transaction-icon" :class="item.color"><component :is="iconMap[item.iconKey]" :size="17" /></span><strong>{{ item.title }}</strong></div><span class="muted">{{ item.category }}</span><span class="muted">{{ item.time }}</span><div class="row-actions"><strong class="amount" :class="{ positive: item.type === 'income' }">{{ item.type === 'income' ? '+' : '-' }}¥{{ formatMoney(item.amountMinor) }}</strong><button class="row-action" title="编辑账单" @click="openEdit(item)"><Pencil :size="14" /></button><button class="row-action danger" title="删除账单" @click="deleteEntry(item.id)"><Trash2 :size="14" /></button></div></div>
+            <div class="table-head"><span>账单信息</span><span>分类 / 账户</span><span>时间</span><span class="align-right">金额 / 操作</span></div>
+            <div v-for="item in filteredEntries" :key="item.id" class="transaction-row"><div class="transaction-title"><span class="transaction-icon" :class="item.color"><component :is="iconMap[item.iconKey]" :size="17" /></span><strong>{{ item.title }}</strong></div><span class="muted category-account-cell">{{ item.category }}<small>{{ item.account }}</small></span><span class="muted">{{ item.time }}</span><div class="row-actions"><strong class="amount" :class="{ positive: item.type === 'income' }">{{ item.type === 'income' ? '+' : '-' }}¥{{ formatMoney(item.amountMinor) }}</strong><button class="row-action" title="编辑账单" @click="openEdit(item)"><Pencil :size="14" /></button><button class="row-action danger" title="删除账单" @click="deleteEntry(item.id)"><Trash2 :size="14" /></button></div></div>
             <div v-if="filteredEntries.length === 0" class="empty-state">{{ entries.length === 0 ? '还没有账单，点击右上角「记一笔」开始记录。' : '没有找到符合条件的账单，试试调整筛选条件。' }}</div>
           </section>
         </template>
@@ -488,6 +585,41 @@ onMounted(async () => {
           </div>
         </template>
 
+        <template v-else-if="route.name === 'accounts'">
+          <div class="page-heading"><div><div class="eyebrow">ACCOUNT MANAGEMENT</div><h1>账户管理</h1><p>管理现金、银行卡和电子钱包，查看各账户当前余额。</p></div></div>
+          <p v-if="pageError" class="form-error page-error">{{ pageError }}</p>
+          <div class="summary-grid account-summary">
+            <article class="summary-card balance-card"><div class="card-top"><span>启用账户总余额</span><span class="card-icon"><Wallet :size="18" /></span></div><div class="money">¥ {{ formatMoney(totalAccountBalanceMinor) }}</div><div class="card-foot">期初余额 + 收入 - 支出</div></article>
+            <article class="summary-card"><div class="card-top"><span>启用账户</span><span class="card-icon income"><Wallet :size="18" /></span></div><div class="money">{{ activeAccounts.length }} <span class="decimal">个</span></div><div class="card-foot">可用于新增账单</div></article>
+            <article class="summary-card"><div class="card-top"><span>已归档账户</span><span class="card-icon daily"><CalendarDays :size="18" /></span></div><div class="money">{{ accounts.filter(item => item.isArchived).length }} <span class="decimal">个</span></div><div class="card-foot">保留历史账单关联</div></article>
+            <article class="summary-card"><div class="card-top"><span>账户关联账单</span><span class="card-icon expense"><TrendingDown :size="18" /></span></div><div class="money">{{ accounts.reduce((sum, item) => sum + item.entryCount, 0) }} <span class="decimal">笔</span></div><div class="card-foot">包含已归档账户</div></article>
+          </div>
+          <p class="budget-hint account-migration-note">旧账单在过去没有记录资金来源，本次已统一关联到「默认账户」。如需准确显示该账户余额，请编辑账户并填写迁移前的实际期初余额。</p>
+          <div class="account-management-layout">
+            <section class="panel account-editor"><div class="panel-heading"><div><h2>{{ editingAccountId ? '编辑账户' : '新增账户' }}</h2><p>期初余额是开始使用 MemoLedger 时该账户已有的金额。</p></div></div>
+              <form class="budget-form" @submit.prevent="saveAccount">
+                <label>账户名称<input v-model="accountName" maxlength="40" required placeholder="例如：招商银行卡" /></label>
+                <label>账户类型<select v-model="accountType"><option value="cash">现金</option><option value="bank">银行卡</option><option value="e_wallet">电子钱包</option><option value="other">其他</option></select></label>
+                <label>期初余额（元）<input v-model="accountOpeningBalance" type="number" min="0" step="0.01" required placeholder="0.00" /></label>
+                <button class="primary-btn submit-btn" type="submit" :disabled="accountSaving">{{ accountSaving ? '保存中…' : editingAccountId ? '保存修改' : '新增账户' }}</button>
+                <button v-if="editingAccountId" class="category-cancel" type="button" @click="resetAccountForm">取消编辑</button>
+              </form>
+            </section>
+            <section class="panel account-list-panel"><div class="panel-heading"><div><h2>我的账户</h2><p>{{ accounts.length }} 个账户 · 余额根据关联账单自动计算</p></div></div>
+              <div v-if="accountLoading" class="empty-state">正在加载账户…</div>
+              <div v-else-if="!accounts.length" class="empty-state">还没有账户，请先创建一个账户。</div>
+              <div v-else>
+                <div v-for="item in accounts" :key="item.id" class="managed-account" :class="{ archived: item.isArchived }">
+                  <div class="account-identity"><span class="account-icon"><Wallet :size="17" /></span><div><strong>{{ item.name }}</strong><small>{{ accountTypeLabel(item.type) }} · {{ item.entryCount }} 笔账单{{ item.isArchived ? ' · 已归档' : '' }}</small></div></div>
+                  <div class="account-balance"><strong>¥{{ formatMoney(item.balanceMinor) }}</strong><small>期初 ¥{{ formatMoney(item.openingBalanceMinor) }}</small></div>
+                  <div class="row-actions"><button class="row-action" title="编辑账户" @click="editAccount(item)"><Pencil :size="14" /></button><button class="row-action" :title="item.isArchived ? '恢复启用' : '归档账户'" @click="toggleAccountArchive(item)"><MoreHorizontal :size="14" /></button><button class="row-action danger" title="删除账户" @click="deleteAccount(item)"><Trash2 :size="14" /></button></div>
+                </div>
+              </div>
+              <p class="budget-hint">已关联账单的账户不能删除，但可以归档。归档后仍保留历史记录，且不能再用于新账单。</p>
+            </section>
+          </div>
+        </template>
+
         <template v-else-if="route.name === 'categories'">
           <div class="page-heading"><div><div class="eyebrow">CATEGORY MANAGEMENT</div><h1>分类管理</h1><p>统一管理收入和支出分类，账单与分类预算共用这套分类数据。</p></div></div>
           <p v-if="pageError" class="form-error page-error">{{ pageError }}</p>
@@ -520,6 +652,6 @@ onMounted(async () => {
       </div>
     </section>
 
-    <div v-if="showAdd" class="modal-backdrop" @click.self="showAdd = false"><form class="add-modal" @submit.prevent="saveEntry"><div class="modal-title"><div><h2>{{ editingId ? '编辑账单' : '记一笔' }}</h2><p>账单将安全保存到你的云端账本。</p></div><button type="button" class="close-btn" @click="showAdd = false">×</button></div><label>收支类型<select v-model="entryType" @change="onEntryTypeChange"><option value="expense">支出</option><option value="income">收入</option></select></label><label>账单内容<input v-model="note" autofocus maxlength="200" required placeholder="例如：午餐、打车、工资" /></label><label>分类<select v-model="entryCategoryId" required><option v-for="item in (entryType === 'expense' ? expenseCategories : incomeCategories)" :key="item.id" :value="item.id">{{ item.name }}</option></select></label><label>金额（元）<input v-model="amount" type="number" min="0.01" step="0.01" required placeholder="0.00" /></label><p v-if="pageError" class="form-error">{{ pageError }}</p><button class="primary-btn submit-btn" type="submit" :disabled="saving">{{ saving ? '保存中…' : '保存账单' }}</button></form></div>
+    <div v-if="showAdd" class="modal-backdrop" @click.self="showAdd = false"><form class="add-modal" @submit.prevent="saveEntry"><div class="modal-title"><div><h2>{{ editingId ? '编辑账单' : '记一笔' }}</h2><p>账单将安全保存到你的云端账本。</p></div><button type="button" class="close-btn" @click="showAdd = false">×</button></div><label>收支类型<select v-model="entryType" @change="onEntryTypeChange"><option value="expense">支出</option><option value="income">收入</option></select></label><label>账单内容<input v-model="note" autofocus maxlength="200" required placeholder="例如：午餐、打车、工资" /></label><label>分类<select v-model="entryCategoryId" required><option v-for="item in (entryType === 'expense' ? expenseCategories : incomeCategories)" :key="item.id" :value="item.id">{{ item.name }}</option></select></label><label>资金账户<select v-model="entryAccountId" required><option v-for="item in entryAccountOptions" :key="item.id" :value="item.id">{{ item.name }}{{ item.isArchived ? '（已归档，仅保留原账单）' : '' }}</option></select></label><label>金额（元）<input v-model="amount" type="number" min="0.01" step="0.01" required placeholder="0.00" /></label><p v-if="pageError" class="form-error">{{ pageError }}</p><button class="primary-btn submit-btn" type="submit" :disabled="saving || !activeAccounts.length">{{ saving ? '保存中…' : '保存账单' }}</button><p v-if="!activeAccounts.length" class="form-error">没有可用账户，请先到「账户管理」创建或启用账户。</p></form></div>
   </main>
 </template>

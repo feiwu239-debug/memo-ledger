@@ -7,6 +7,7 @@ type Bindings = Env & { JWT_SECRET: string }
 type AuthVariables = { userId: string; email: string }
 type AppEnv = { Bindings: Bindings; Variables: AuthVariables }
 type LedgerType = 'expense' | 'income'
+type AccountType = 'cash' | 'bank' | 'e_wallet' | 'other'
 type EntryRow = {
   id: string
   type: LedgerType
@@ -14,6 +15,8 @@ type EntryRow = {
   currency: string
   category_id: string | null
   category: string | null
+  account_id: string | null
+  account: string | null
   note: string
   occurred_at: string
   created_at: string
@@ -126,6 +129,8 @@ function formatEntry(row: EntryRow) {
     title: row.note,
     categoryId: row.category_id,
     category,
+    accountId: row.account_id,
+    account: row.account || '默认账户',
     time,
     amountMinor: row.amount_minor,
     currency: row.currency,
@@ -180,6 +185,13 @@ app.post('/api/auth/register', async (c) => {
       c.env.DB.prepare('INSERT INTO users (id, email, password_hash) VALUES (?, ?, ?)').bind(userId, email, passwordHash),
       ...DEFAULT_CATEGORIES.map((category) => c.env.DB.prepare('INSERT INTO categories (id, user_id, name, type, icon, color) VALUES (?, ?, ?, ?, ?, ?)')
         .bind(crypto.randomUUID(), userId, category.name, category.type, category.icon, category.color)),
+      ...([
+        { name: '现金', type: 'cash', icon: 'wallet', color: 'green' },
+        { name: '银行卡', type: 'bank', icon: 'landmark', color: 'blue' },
+        { name: '支付宝', type: 'e_wallet', icon: 'smartphone', color: 'blue' },
+        { name: '微信', type: 'e_wallet', icon: 'message-circle', color: 'green' },
+      ] as Array<{ name: string; type: AccountType; icon: string; color: string }>).map((account, index) => c.env.DB.prepare('INSERT INTO accounts (id, user_id, name, type, icon, color, sort_order) VALUES (?, ?, ?, ?, ?, ?, ?)')
+        .bind(crypto.randomUUID(), userId, account.name, account.type, account.icon, account.color, index)),
     ]
     await c.env.DB.batch(statements)
   } catch (error) {
@@ -207,6 +219,92 @@ app.post('/api/auth/login', async (c) => {
 
 app.use('/api/auth/me', authenticate)
 app.get('/api/auth/me', (c) => c.json({ user: { id: c.get('userId'), email: c.get('email') } }))
+
+app.use('/api/accounts', authenticate)
+app.use('/api/accounts/*', authenticate)
+
+app.get('/api/accounts', async (c) => {
+  const rows = await c.env.DB.prepare(`
+    SELECT a.id, a.name, a.type, a.opening_balance_minor, a.icon, a.color, a.sort_order, a.is_archived,
+      a.opening_balance_minor + COALESCE(SUM(CASE WHEN e.type = 'income' THEN e.amount_minor WHEN e.type = 'expense' THEN -e.amount_minor ELSE 0 END), 0) AS balance_minor,
+      COUNT(e.id) AS entry_count
+    FROM accounts a
+    LEFT JOIN ledger_entries e ON e.account_id = a.id AND e.user_id = a.user_id AND e.deleted_at IS NULL
+    WHERE a.user_id = ?
+    GROUP BY a.id
+    ORDER BY a.is_archived, a.sort_order, a.name
+  `).bind(c.get('userId')).all<{
+    id: string; name: string; type: AccountType; opening_balance_minor: number; icon: string | null; color: string | null;
+    sort_order: number; is_archived: number; balance_minor: number; entry_count: number
+  }>()
+  return c.json({ accounts: (rows.results || []).map((row) => ({
+    id: row.id, name: row.name, type: row.type, openingBalanceMinor: row.opening_balance_minor,
+    balanceMinor: row.balance_minor, icon: row.icon, color: row.color, sortOrder: row.sort_order,
+    isArchived: row.is_archived === 1, entryCount: row.entry_count,
+  })) })
+})
+
+app.post('/api/accounts', async (c) => {
+  const body = await c.req.json<{ name?: string; type?: AccountType; openingBalanceMinor?: number }>().catch(() => ({} as { name?: string; type?: AccountType; openingBalanceMinor?: number }))
+  const name = typeof body.name === 'string' ? body.name.trim() : ''
+  const type = body.type
+  const openingBalanceMinor = body.openingBalanceMinor ?? 0
+  if (!name || name.length > 40) return jsonError(c, 400, 'INVALID_NAME', '账户名称不能为空且不能超过 40 个字符')
+  if (!['cash', 'bank', 'e_wallet', 'other'].includes(type || '')) return jsonError(c, 400, 'INVALID_TYPE', '账户类型不正确')
+  if (!Number.isSafeInteger(openingBalanceMinor) || openingBalanceMinor < 0 || openingBalanceMinor > 1_000_000_000_000) return jsonError(c, 400, 'INVALID_BALANCE', '期初余额必须为不小于 0 的有效金额')
+  const id = crypto.randomUUID()
+  try {
+    await c.env.DB.prepare('INSERT INTO accounts (id, user_id, name, type, opening_balance_minor) VALUES (?, ?, ?, ?, ?)')
+      .bind(id, c.get('userId'), name, type, openingBalanceMinor).run()
+  } catch (error) {
+    if (error instanceof Error && error.message.includes('UNIQUE constraint failed')) return jsonError(c, 409, 'ACCOUNT_EXISTS', '已存在同名账户')
+    throw error
+  }
+  return c.json({ account: { id, name, type, openingBalanceMinor, balanceMinor: openingBalanceMinor, isArchived: false, entryCount: 0 } }, 201)
+})
+
+app.patch('/api/accounts/:id', async (c) => {
+  const body = await c.req.json<{ name?: string; type?: AccountType; openingBalanceMinor?: number; isArchived?: boolean }>().catch(() => ({} as { name?: string; type?: AccountType; openingBalanceMinor?: number; isArchived?: boolean }))
+  const userId = c.get('userId')
+  const existing = await c.env.DB.prepare('SELECT id, name, type, opening_balance_minor, is_archived FROM accounts WHERE id = ? AND user_id = ?')
+    .bind(c.req.param('id'), userId).first<{ id: string; name: string; type: AccountType; opening_balance_minor: number; is_archived: number }>()
+  if (!existing) return jsonError(c, 404, 'ACCOUNT_NOT_FOUND', '账户不存在')
+  const name = body.name === undefined ? existing.name : typeof body.name === 'string' ? body.name.trim() : ''
+  const type = body.type === undefined ? existing.type : body.type
+  const openingBalanceMinor = body.openingBalanceMinor === undefined ? existing.opening_balance_minor : body.openingBalanceMinor
+  const isArchived = body.isArchived === undefined ? existing.is_archived === 1 : body.isArchived
+  if (!name || name.length > 40) return jsonError(c, 400, 'INVALID_NAME', '账户名称不能为空且不能超过 40 个字符')
+  if (!['cash', 'bank', 'e_wallet', 'other'].includes(type)) return jsonError(c, 400, 'INVALID_TYPE', '账户类型不正确')
+  if (!Number.isSafeInteger(openingBalanceMinor) || openingBalanceMinor < 0 || openingBalanceMinor > 1_000_000_000_000) return jsonError(c, 400, 'INVALID_BALANCE', '期初余额必须为不小于 0 的有效金额')
+  if (body.isArchived !== undefined && typeof body.isArchived !== 'boolean') return jsonError(c, 400, 'INVALID_ARCHIVE_STATUS', '账户归档状态不正确')
+  if (isArchived && existing.is_archived === 0) {
+    const active = await c.env.DB.prepare('SELECT COUNT(*) AS count FROM accounts WHERE user_id = ? AND is_archived = 0').bind(userId).first<{ count: number }>()
+    if ((active?.count || 0) <= 1) return jsonError(c, 409, 'LAST_ACTIVE_ACCOUNT', '至少保留一个启用状态的账户')
+  }
+  try {
+    await c.env.DB.prepare("UPDATE accounts SET name = ?, type = ?, opening_balance_minor = ?, is_archived = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id = ? AND user_id = ?")
+      .bind(name, type, openingBalanceMinor, isArchived ? 1 : 0, existing.id, userId).run()
+  } catch (error) {
+    if (error instanceof Error && error.message.includes('UNIQUE constraint failed')) return jsonError(c, 409, 'ACCOUNT_EXISTS', '已存在同名账户')
+    throw error
+  }
+  return c.json({ account: { id: existing.id, name, type, openingBalanceMinor, isArchived } })
+})
+
+app.delete('/api/accounts/:id', async (c) => {
+  const userId = c.get('userId')
+  const id = c.req.param('id')
+  const existing = await c.env.DB.prepare('SELECT id, is_archived FROM accounts WHERE id = ? AND user_id = ?').bind(id, userId).first<{ id: string; is_archived: number }>()
+  if (!existing) return jsonError(c, 404, 'ACCOUNT_NOT_FOUND', '账户不存在')
+  if (existing.is_archived === 0) {
+    const active = await c.env.DB.prepare('SELECT COUNT(*) AS count FROM accounts WHERE user_id = ? AND is_archived = 0').bind(userId).first<{ count: number }>()
+    if ((active?.count || 0) <= 1) return jsonError(c, 409, 'LAST_ACTIVE_ACCOUNT', '至少保留一个启用状态的账户')
+  }
+  const usage = await c.env.DB.prepare('SELECT COUNT(*) AS count FROM ledger_entries WHERE user_id = ? AND account_id = ?').bind(userId, id).first<{ count: number }>()
+  if ((usage?.count || 0) > 0) return jsonError(c, 409, 'ACCOUNT_IN_USE', '该账户已有账单记录，请先归档，不要删除历史账户')
+  await c.env.DB.prepare('DELETE FROM accounts WHERE id = ? AND user_id = ?').bind(id, userId).run()
+  return c.json({ ok: true })
+})
 
 app.use('/api/categories', authenticate)
 app.use('/api/categories/*', authenticate)
@@ -288,9 +386,10 @@ app.get('/api/entries', async (c) => {
   const requestedLimit = Number(c.req.query('limit') || 100)
   const limit = Number.isFinite(requestedLimit) ? Math.min(Math.max(Math.trunc(requestedLimit), 1), 200) : 100
   const rows = await c.env.DB.prepare(`
-    SELECT e.id, e.type, e.amount_minor, e.currency, e.category_id, e.note, e.occurred_at, e.created_at, e.updated_at, c.name AS category
+    SELECT e.id, e.type, e.amount_minor, e.currency, e.category_id, c.name AS category, e.account_id, a.name AS account, e.note, e.occurred_at, e.created_at, e.updated_at
     FROM ledger_entries e
     LEFT JOIN categories c ON c.id = e.category_id AND c.user_id = e.user_id
+    LEFT JOIN accounts a ON a.id = e.account_id AND a.user_id = e.user_id
     WHERE e.user_id = ? AND e.deleted_at IS NULL
     ORDER BY e.occurred_at DESC, e.created_at DESC LIMIT ?
   `).bind(c.get('userId'), limit).all<EntryRow>()
@@ -298,7 +397,7 @@ app.get('/api/entries', async (c) => {
 })
 
 app.post('/api/entries', async (c) => {
-  const body = await c.req.json<{ title?: string; category?: string; categoryId?: string; amountMinor?: number; type?: LedgerType; currency?: string; occurredAt?: string }>().catch(() => ({} as { title?: string; category?: string; categoryId?: string; amountMinor?: number; type?: LedgerType; currency?: string; occurredAt?: string }))
+  const body = await c.req.json<{ title?: string; category?: string; categoryId?: string; accountId?: string; amountMinor?: number; type?: LedgerType; currency?: string; occurredAt?: string }>().catch(() => ({} as { title?: string; category?: string; categoryId?: string; accountId?: string; amountMinor?: number; type?: LedgerType; currency?: string; occurredAt?: string }))
   const title = typeof body.title === 'string' ? body.title.trim() : ''
   const amountMinor = body.amountMinor
   const type = body.type
@@ -313,6 +412,15 @@ app.post('/api/entries', async (c) => {
   if (categoryName.length > 40) return jsonError(c, 400, 'INVALID_CATEGORY', '分类名称不能超过 40 个字符')
 
   const userId = c.get('userId')
+  let accountId = body.accountId || ''
+  if (accountId) {
+    const selectedAccount = await c.env.DB.prepare('SELECT id FROM accounts WHERE id = ? AND user_id = ? AND is_archived = 0').bind(accountId, userId).first<{ id: string }>()
+    if (!selectedAccount) return jsonError(c, 400, 'ACCOUNT_NOT_FOUND', '请选择一个有效且已启用的账户')
+  } else {
+    const defaultAccount = await c.env.DB.prepare('SELECT id FROM accounts WHERE user_id = ? AND is_archived = 0 ORDER BY sort_order, name LIMIT 1').bind(userId).first<{ id: string }>()
+    if (!defaultAccount) return jsonError(c, 400, 'ACCOUNT_NOT_FOUND', '请先创建并启用一个账户')
+    accountId = defaultAccount.id
+  }
   let categoryId = body.categoryId || ''
   if (categoryId) {
     const selected = await c.env.DB.prepare('SELECT id FROM categories WHERE id = ? AND user_id = ? AND type = ?').bind(categoryId, userId, type).first<{ id: string }>()
@@ -321,11 +429,12 @@ app.post('/api/entries', async (c) => {
     categoryId = await resolveCategoryId(c.env.DB, userId, categoryName, type)
   }
   const id = crypto.randomUUID()
-  await c.env.DB.prepare('INSERT INTO ledger_entries (id, user_id, type, amount_minor, currency, category_id, note, occurred_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
-    .bind(id, userId, type, amountMinor, currency, categoryId, title, new Date(occurredAt).toISOString()).run()
+  await c.env.DB.prepare('INSERT INTO ledger_entries (id, user_id, type, amount_minor, currency, category_id, account_id, note, occurred_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
+    .bind(id, userId, type, amountMinor, currency, categoryId, accountId, title, new Date(occurredAt).toISOString()).run()
   const row = await c.env.DB.prepare(`
-    SELECT e.id, e.type, e.amount_minor, e.currency, e.category_id, e.note, e.occurred_at, e.created_at, e.updated_at, c.name AS category
+    SELECT e.id, e.type, e.amount_minor, e.currency, e.category_id, c.name AS category, e.account_id, a.name AS account, e.note, e.occurred_at, e.created_at, e.updated_at
     FROM ledger_entries e LEFT JOIN categories c ON c.id = e.category_id AND c.user_id = e.user_id
+    LEFT JOIN accounts a ON a.id = e.account_id AND a.user_id = e.user_id
     WHERE e.id = ? AND e.user_id = ?
   `).bind(id, userId).first<EntryRow>()
   return c.json({ entry: row ? formatEntry(row) : null }, 201)
@@ -334,10 +443,10 @@ app.post('/api/entries', async (c) => {
 app.patch('/api/entries/:id', async (c) => {
   const id = c.req.param('id')
   const userId = c.get('userId')
-  const existing = await c.env.DB.prepare('SELECT id, type, amount_minor, note, occurred_at, category_id FROM ledger_entries WHERE id = ? AND user_id = ? AND deleted_at IS NULL')
-    .bind(id, userId).first<{ id: string; type: LedgerType; amount_minor: number; note: string; occurred_at: string; category_id: string | null }>()
+  const existing = await c.env.DB.prepare('SELECT id, type, amount_minor, note, occurred_at, category_id, account_id FROM ledger_entries WHERE id = ? AND user_id = ? AND deleted_at IS NULL')
+    .bind(id, userId).first<{ id: string; type: LedgerType; amount_minor: number; note: string; occurred_at: string; category_id: string | null; account_id: string | null }>()
   if (!existing) return jsonError(c, 404, 'ENTRY_NOT_FOUND', '账单不存在')
-  const body = await c.req.json<{ title?: string; category?: string; categoryId?: string; amountMinor?: number; type?: LedgerType; occurredAt?: string }>().catch(() => ({} as { title?: string; category?: string; categoryId?: string; amountMinor?: number; type?: LedgerType; occurredAt?: string }))
+  const body = await c.req.json<{ title?: string; category?: string; categoryId?: string; accountId?: string; amountMinor?: number; type?: LedgerType; occurredAt?: string }>().catch(() => ({} as { title?: string; category?: string; categoryId?: string; accountId?: string; amountMinor?: number; type?: LedgerType; occurredAt?: string }))
   const title = body.title === undefined ? existing.note : typeof body.title === 'string' ? body.title.trim() : ''
   const amountMinor = body.amountMinor === undefined ? existing.amount_minor : body.amountMinor
   const type = body.type || existing.type
@@ -347,6 +456,12 @@ app.patch('/api/entries/:id', async (c) => {
   if (type !== 'expense' && type !== 'income') return jsonError(c, 400, 'INVALID_TYPE', '账单类型不正确')
   if (!Number.isFinite(Date.parse(occurredAt))) return jsonError(c, 400, 'INVALID_DATE', '账单时间不正确')
   let categoryId = existing.category_id
+  let accountId = existing.account_id || ''
+  if (body.accountId !== undefined) {
+    const selectedAccount = await c.env.DB.prepare('SELECT id, is_archived FROM accounts WHERE id = ? AND user_id = ?').bind(body.accountId, userId).first<{ id: string; is_archived: number }>()
+    if (!selectedAccount || (selectedAccount.is_archived === 1 && body.accountId !== existing.account_id)) return jsonError(c, 400, 'ACCOUNT_NOT_FOUND', '请选择一个有效且已启用的账户')
+    accountId = selectedAccount.id
+  }
   if (body.categoryId !== undefined) {
     const selected = await c.env.DB.prepare('SELECT id FROM categories WHERE id = ? AND user_id = ? AND type = ?').bind(body.categoryId, userId, type).first<{ id: string }>()
     if (!selected) return jsonError(c, 400, 'CATEGORY_NOT_FOUND', '请选择当前收支类型下的有效分类')
@@ -356,11 +471,12 @@ app.patch('/api/entries/:id', async (c) => {
     if (categoryName.length > 40) return jsonError(c, 400, 'INVALID_CATEGORY', '分类名称不能超过 40 个字符')
     categoryId = await resolveCategoryId(c.env.DB, userId, categoryName, type)
   }
-  await c.env.DB.prepare('UPDATE ledger_entries SET type = ?, amount_minor = ?, category_id = ?, note = ?, occurred_at = ?, updated_at = strftime(\'%Y-%m-%dT%H:%M:%fZ\',\'now\') WHERE id = ? AND user_id = ?')
-    .bind(type, amountMinor, categoryId, title, new Date(occurredAt).toISOString(), id, userId).run()
+  await c.env.DB.prepare('UPDATE ledger_entries SET type = ?, amount_minor = ?, category_id = ?, account_id = ?, note = ?, occurred_at = ?, updated_at = strftime(\'%Y-%m-%dT%H:%M:%fZ\',\'now\') WHERE id = ? AND user_id = ?')
+    .bind(type, amountMinor, categoryId, accountId, title, new Date(occurredAt).toISOString(), id, userId).run()
   const row = await c.env.DB.prepare(`
-    SELECT e.id, e.type, e.amount_minor, e.currency, e.category_id, e.note, e.occurred_at, e.created_at, e.updated_at, c.name AS category
+    SELECT e.id, e.type, e.amount_minor, e.currency, e.category_id, c.name AS category, e.account_id, a.name AS account, e.note, e.occurred_at, e.created_at, e.updated_at
     FROM ledger_entries e LEFT JOIN categories c ON c.id = e.category_id AND c.user_id = e.user_id
+    LEFT JOIN accounts a ON a.id = e.account_id AND a.user_id = e.user_id
     WHERE e.id = ? AND e.user_id = ?
   `).bind(id, userId).first<EntryRow>()
   return c.json({ entry: row ? formatEntry(row) : null })
