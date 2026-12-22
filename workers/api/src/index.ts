@@ -293,4 +293,12 @@ app.onError((error, c) => {
   return c.json({ code: 'INTERNAL_ERROR', message: '服务器暂时不可用' }, 500)
 })
 
-export default app
+export default {
+  fetch: async (
+    request: Request,
+    env: Bindings,
+    ctx: ExecutionContext,
+  ): Promise<Response> => {
+    return await app.fetch(request, env, ctx)
+  },
+}
