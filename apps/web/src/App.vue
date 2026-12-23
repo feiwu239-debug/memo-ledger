@@ -20,6 +20,7 @@ type LedgerEntry = {
 type LedgerCategory = { id: string; name: string; type: 'expense' | 'income'; icon: string | null; color: string | null; sortOrder: number }
 type AccountType = 'cash' | 'bank' | 'e_wallet' | 'other'
 type LedgerAccount = { id: string; name: string; type: AccountType; openingBalanceMinor: number; balanceMinor: number; icon?: string | null; color?: string | null; sortOrder?: number; isArchived: boolean; entryCount: number }
+type LedgerTransfer = { id: string; fromAccountId: string; fromAccount: string; toAccountId: string; toAccount: string; amountMinor: number; note: string; occurredAt: string; createdAt: string }
 
 const monthLabel = new Intl.DateTimeFormat('zh-CN', { year: 'numeric', month: 'long' }).format(new Date())
 const route = useRoute()
@@ -29,6 +30,7 @@ const pageTitles: Record<string, string> = {
   analytics: '统计分析',
   budgets: '预算管理',
   accounts: '账户管理',
+  transfers: '账户转账',
   categories: '分类管理',
 }
 const currentPageTitle = computed(() => pageTitles[String(route.name)] || '总览')
@@ -39,6 +41,7 @@ const today = new Date()
 const entries = ref<LedgerEntry[]>([])
 const categories = ref<LedgerCategory[]>([])
 const accounts = ref<LedgerAccount[]>([])
+const transfers = ref<LedgerTransfer[]>([])
 const entryKeyword = ref('')
 const entryTypeFilter = ref<'all' | 'expense' | 'income'>('all')
 const entryCategoryFilter = ref('all')
@@ -79,6 +82,18 @@ const accountOpeningBalance = ref('0')
 const editingAccountId = ref<string | null>(null)
 const accountSaving = ref(false)
 const accountLoading = ref(false)
+const transferFromAccountId = ref('')
+const transferToAccountId = ref('')
+const transferAmount = ref('')
+const transferNote = ref('')
+const transferOccurredAt = ref(new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 16))
+const transferSaving = ref(false)
+const transferLoading = ref(false)
+watch(transferFromAccountId, (accountId) => {
+  if (transferToAccountId.value === accountId) {
+    transferToAccountId.value = activeAccounts.value.find((item) => item.id !== accountId)?.id || ''
+  }
+})
 const monthEntries = computed(() => entries.value.filter((item) => {
   const date = new Date(item.occurredAt)
   return date.getFullYear() === today.getFullYear() && date.getMonth() === today.getMonth()
@@ -184,6 +199,16 @@ async function loadAccounts() {
   }
 }
 
+async function loadTransfers() {
+  transferLoading.value = true
+  try {
+    const result = await apiRequest<{ transfers: LedgerTransfer[] }>('/transfers')
+    transfers.value = result.transfers
+  } finally {
+    transferLoading.value = false
+  }
+}
+
 async function loadBudgets() {
   budgetLoading.value = true
   try {
@@ -245,7 +270,9 @@ async function submitAuth() {
     await loadEntries()
     await loadCategories()
     await loadAccounts()
+    await loadTransfers()
     await loadBudgets()
+    if (route.name === 'transfers') resetTransferForm()
     isAuthenticated.value = true
   } catch (error) {
     logout()
@@ -262,6 +289,7 @@ function logout() {
   entries.value = []
   categories.value = []
   accounts.value = []
+  transfers.value = []
   budgets.value = []
   localStorage.removeItem(TOKEN_KEY)
 }
@@ -334,6 +362,51 @@ async function deleteEntry(id: string) {
 
 function accountTypeLabel(type: AccountType) {
   return ({ cash: '现金', bank: '银行卡', e_wallet: '电子钱包', other: '其他' })[type]
+}
+
+function resetTransferForm() {
+  transferFromAccountId.value = activeAccounts.value.find((item) => item.balanceMinor > 0)?.id || activeAccounts.value[0]?.id || ''
+  transferToAccountId.value = activeAccounts.value.find((item) => item.id !== transferFromAccountId.value)?.id || ''
+  transferAmount.value = ''
+  transferNote.value = ''
+  transferOccurredAt.value = new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 16)
+}
+
+async function saveTransfer() {
+  const value = Number(transferAmount.value)
+  if (!transferFromAccountId.value || !transferToAccountId.value || transferFromAccountId.value === transferToAccountId.value) {
+    pageError.value = '请选择不同的转出账户和转入账户'
+    return
+  }
+  if (!Number.isFinite(value) || value <= 0) { pageError.value = '请输入有效的转账金额'; return }
+  transferSaving.value = true
+  pageError.value = ''
+  try {
+    await apiRequest('/transfers', { method: 'POST', body: JSON.stringify({
+      fromAccountId: transferFromAccountId.value,
+      toAccountId: transferToAccountId.value,
+      amountMinor: Math.round(value * 100),
+      note: transferNote.value.trim(),
+      occurredAt: new Date(transferOccurredAt.value).toISOString(),
+    }) })
+    resetTransferForm()
+    await Promise.all([loadTransfers(), loadAccounts()])
+  } catch (error) {
+    pageError.value = error instanceof Error ? error.message : '转账失败，请重试'
+  } finally {
+    transferSaving.value = false
+  }
+}
+
+async function deleteTransfer(item: LedgerTransfer) {
+  if (!window.confirm(`确定撤销这笔 ¥${formatMoney(item.amountMinor)} 的转账吗？撤销后会恢复转出账户余额。`)) return
+  pageError.value = ''
+  try {
+    await apiRequest(`/transfers/${item.id}`, { method: 'DELETE' })
+    await Promise.all([loadTransfers(), loadAccounts()])
+  } catch (error) {
+    pageError.value = error instanceof Error ? error.message : '撤销转账失败'
+  }
 }
 
 function resetAccountForm() {
@@ -446,6 +519,11 @@ watch(() => route.name, (name, previousName) => {
   if (name === 'accounts' && previousName !== 'accounts' && isAuthenticated.value) {
     void loadAccounts()
   }
+  if (name === 'transfers' && previousName !== 'transfers' && isAuthenticated.value) {
+    void Promise.all([loadTransfers(), loadAccounts()]).then(() => {
+      if (!transferFromAccountId.value || !transferToAccountId.value) resetTransferForm()
+    })
+  }
 })
 
 onMounted(async () => {
@@ -456,7 +534,9 @@ onMounted(async () => {
     await loadEntries()
     await loadCategories()
     await loadAccounts()
+    await loadTransfers()
     await loadBudgets()
+    if (route.name === 'transfers') resetTransferForm()
     isAuthenticated.value = true
   } catch (error) {
     logout()
@@ -491,6 +571,7 @@ onMounted(async () => {
       <RouterLink :to="{ name: 'budgets' }" class="nav-item" :class="{ active: route.name === 'budgets' }"><span>◎</span> 预算管理</RouterLink>
       <div class="side-label second">管理</div>
       <RouterLink :to="{ name: 'accounts' }" class="nav-item" :class="{ active: route.name === 'accounts' }"><span>▤</span> 账户管理</RouterLink>
+      <RouterLink :to="{ name: 'transfers' }" class="nav-item" :class="{ active: route.name === 'transfers' }"><span>⇄</span> 账户转账</RouterLink>
       <RouterLink :to="{ name: 'categories' }" class="nav-item" :class="{ active: route.name === 'categories' }"><span>⌘</span> 分类管理</RouterLink>
       <div class="sidebar-bottom"><div class="avatar">M</div><div><strong>我的账本</strong><small>个人空间</small></div><MoreHorizontal :size="18" /></div>
     </aside>
@@ -590,12 +671,12 @@ onMounted(async () => {
           <div class="page-heading"><div><div class="eyebrow">ACCOUNT MANAGEMENT</div><h1>账户管理</h1><p>管理现金、银行卡和电子钱包，查看各账户当前余额。</p></div></div>
           <p v-if="pageError" class="form-error page-error">{{ pageError }}</p>
           <div class="summary-grid account-summary">
-            <article class="summary-card balance-card"><div class="card-top"><span>启用账户总余额</span><span class="card-icon"><Wallet :size="18" /></span></div><div class="money">¥ {{ formatMoney(totalAccountBalanceMinor) }}</div><div class="card-foot">期初余额 + 收入 - 支出</div></article>
+            <article class="summary-card balance-card"><div class="card-top"><span>启用账户总余额</span><span class="card-icon"><Wallet :size="18" /></span></div><div class="money">¥ {{ formatMoney(totalAccountBalanceMinor) }}</div><div class="card-foot">期初 + 收入 - 支出 + 转入 - 转出</div></article>
             <article class="summary-card"><div class="card-top"><span>启用账户</span><span class="card-icon income"><Wallet :size="18" /></span></div><div class="money">{{ activeAccounts.length }} <span class="decimal">个</span></div><div class="card-foot">可用于新增账单</div></article>
             <article class="summary-card"><div class="card-top"><span>已归档账户</span><span class="card-icon daily"><CalendarDays :size="18" /></span></div><div class="money">{{ accounts.filter(item => item.isArchived).length }} <span class="decimal">个</span></div><div class="card-foot">保留历史账单关联</div></article>
             <article class="summary-card"><div class="card-top"><span>账户关联账单</span><span class="card-icon expense"><TrendingDown :size="18" /></span></div><div class="money">{{ accounts.reduce((sum, item) => sum + item.entryCount, 0) }} <span class="decimal">笔</span></div><div class="card-foot">包含已归档账户</div></article>
           </div>
-          <p class="budget-hint account-migration-note">旧账单在过去没有记录资金来源，本次已统一关联到「默认账户」。如需准确显示该账户余额，请编辑账户并填写迁移前的实际期初余额。</p>
+          <p class="budget-hint account-migration-note">旧账单在过去没有记录资金来源，本次已统一关联到「默认账户」。如需准确显示该账户余额，请编辑账户并填写迁移前的实际期初余额。账户间转账不会计入收入或支出。</p>
           <div class="account-management-layout">
             <section class="panel account-editor"><div class="panel-heading"><div><h2>{{ editingAccountId ? '编辑账户' : '新增账户' }}</h2><p>期初余额是开始使用 MemoLedger 时该账户已有的金额。</p></div></div>
               <form class="budget-form" @submit.prevent="saveAccount">
@@ -606,7 +687,7 @@ onMounted(async () => {
                 <button v-if="editingAccountId" class="category-cancel" type="button" @click="resetAccountForm">取消编辑</button>
               </form>
             </section>
-            <section class="panel account-list-panel"><div class="panel-heading"><div><h2>我的账户</h2><p>{{ accounts.length }} 个账户 · 余额根据关联账单自动计算</p></div></div>
+            <section class="panel account-list-panel"><div class="panel-heading"><div><h2>我的账户</h2><p>{{ accounts.length }} 个账户 · 余额根据账单和转账自动计算</p></div></div>
               <div v-if="accountLoading" class="empty-state">正在加载账户…</div>
               <div v-else-if="!accounts.length" class="empty-state">还没有账户，请先创建一个账户。</div>
               <div v-else>
@@ -617,6 +698,37 @@ onMounted(async () => {
                 </div>
               </div>
               <p class="budget-hint">已关联账单的账户不能删除，但可以归档。归档后仍保留历史记录，且不能再用于新账单。</p>
+            </section>
+          </div>
+        </template>
+
+        <template v-else-if="route.name === 'transfers'">
+          <div class="page-heading"><div><div class="eyebrow">ACCOUNT TRANSFERS</div><h1>账户转账</h1><p>在自己的不同资金账户之间划转，不会计入收入或支出。</p></div></div>
+          <p v-if="pageError" class="form-error page-error">{{ pageError }}</p>
+          <div class="transfer-layout">
+            <section class="panel transfer-editor">
+              <div class="panel-heading"><div><h2>发起转账</h2><p>转出账户余额必须足够，转账成功后会同步更新双方余额。</p></div></div>
+              <form class="budget-form" @submit.prevent="saveTransfer">
+                <label>转出账户<select v-model="transferFromAccountId" required><option value="" disabled>选择资金来源</option><option v-for="item in activeAccounts" :key="item.id" :value="item.id">{{ item.name }} · ¥{{ formatMoney(item.balanceMinor) }}</option></select></label>
+                <label>转入账户<select v-model="transferToAccountId" required><option value="" disabled>选择资金去向</option><option v-for="item in activeAccounts.filter(account => account.id !== transferFromAccountId)" :key="item.id" :value="item.id">{{ item.name }}</option></select></label>
+                <label>转账金额（元）<input v-model="transferAmount" type="number" min="0.01" step="0.01" required placeholder="例如：500.00" /></label>
+                <label>转账时间<input v-model="transferOccurredAt" type="datetime-local" required /></label>
+                <label>备注（选填）<input v-model="transferNote" maxlength="200" placeholder="例如：银行卡充值到支付宝" /></label>
+                <button class="primary-btn submit-btn" type="submit" :disabled="transferSaving || activeAccounts.length < 2">{{ transferSaving ? '转账中…' : '确认转账' }}</button>
+              </form>
+              <p class="budget-hint">转账只改变资金所在账户，不会产生收入、支出或影响分类预算。若转账记录有误，可以在右侧撤销。</p>
+            </section>
+            <section class="panel transfer-list-panel">
+              <div class="panel-heading"><div><h2>转账记录</h2><p>最近 200 笔转账记录</p></div></div>
+              <div v-if="transferLoading" class="empty-state">正在加载转账记录…</div>
+              <div v-else-if="!transfers.length" class="empty-state">暂无转账记录。创建第一笔账户转账后，会显示在这里。</div>
+              <div v-else class="transfer-list">
+                <div v-for="item in transfers" :key="item.id" class="transfer-row">
+                  <div class="transfer-symbol">⇄</div>
+                  <div class="transfer-description"><strong>{{ item.fromAccount }} <span>→</span> {{ item.toAccount }}</strong><small>{{ item.note || '账户资金划转' }} · {{ new Date(item.occurredAt).toLocaleString('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }) }}</small></div>
+                  <div class="transfer-value"><strong>¥{{ formatMoney(item.amountMinor) }}</strong><button class="row-action danger" title="撤销转账" @click="deleteTransfer(item)"><Trash2 :size="14" /></button></div>
+                </div>
+              </div>
             </section>
           </div>
         </template>

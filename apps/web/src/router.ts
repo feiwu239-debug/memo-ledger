@@ -10,6 +10,7 @@ const router = createRouter({
     { path: '/analytics', name: 'analytics', component: placeholder },
     { path: '/budgets', name: 'budgets', component: placeholder },
     { path: '/accounts', name: 'accounts', component: placeholder },
+    { path: '/transfers', name: 'transfers', component: placeholder },
     { path: '/categories', name: 'categories', component: placeholder },
     { path: '/:pathMatch(.*)*', redirect: { name: 'dashboard' } },
   ],

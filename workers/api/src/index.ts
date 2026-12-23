@@ -226,7 +226,10 @@ app.use('/api/accounts/*', authenticate)
 app.get('/api/accounts', async (c) => {
   const rows = await c.env.DB.prepare(`
     SELECT a.id, a.name, a.type, a.opening_balance_minor, a.icon, a.color, a.sort_order, a.is_archived,
-      a.opening_balance_minor + COALESCE(SUM(CASE WHEN e.type = 'income' THEN e.amount_minor WHEN e.type = 'expense' THEN -e.amount_minor ELSE 0 END), 0) AS balance_minor,
+      a.opening_balance_minor
+        + COALESCE(SUM(CASE WHEN e.type = 'income' THEN e.amount_minor WHEN e.type = 'expense' THEN -e.amount_minor ELSE 0 END), 0)
+        + COALESCE((SELECT SUM(t.amount_minor) FROM account_transfers t WHERE t.to_account_id = a.id AND t.user_id = a.user_id AND t.deleted_at IS NULL), 0)
+        - COALESCE((SELECT SUM(t.amount_minor) FROM account_transfers t WHERE t.from_account_id = a.id AND t.user_id = a.user_id AND t.deleted_at IS NULL), 0) AS balance_minor,
       COUNT(e.id) AS entry_count
     FROM accounts a
     LEFT JOIN ledger_entries e ON e.account_id = a.id AND e.user_id = a.user_id AND e.deleted_at IS NULL
@@ -300,9 +303,78 @@ app.delete('/api/accounts/:id', async (c) => {
     const active = await c.env.DB.prepare('SELECT COUNT(*) AS count FROM accounts WHERE user_id = ? AND is_archived = 0').bind(userId).first<{ count: number }>()
     if ((active?.count || 0) <= 1) return jsonError(c, 409, 'LAST_ACTIVE_ACCOUNT', '至少保留一个启用状态的账户')
   }
-  const usage = await c.env.DB.prepare('SELECT COUNT(*) AS count FROM ledger_entries WHERE user_id = ? AND account_id = ?').bind(userId, id).first<{ count: number }>()
-  if ((usage?.count || 0) > 0) return jsonError(c, 409, 'ACCOUNT_IN_USE', '该账户已有账单记录，请先归档，不要删除历史账户')
+  const [usage, transferUsage] = await Promise.all([
+    c.env.DB.prepare('SELECT COUNT(*) AS count FROM ledger_entries WHERE user_id = ? AND account_id = ?').bind(userId, id).first<{ count: number }>(),
+    c.env.DB.prepare('SELECT COUNT(*) AS count FROM account_transfers WHERE user_id = ? AND (from_account_id = ? OR to_account_id = ?)').bind(userId, id, id).first<{ count: number }>(),
+  ])
+  if ((usage?.count || 0) > 0 || (transferUsage?.count || 0) > 0) return jsonError(c, 409, 'ACCOUNT_IN_USE', '该账户已有账单或转账记录，请先归档，不要删除历史账户')
   await c.env.DB.prepare('DELETE FROM accounts WHERE id = ? AND user_id = ?').bind(id, userId).run()
+  return c.json({ ok: true })
+})
+
+app.use('/api/transfers', authenticate)
+app.use('/api/transfers/*', authenticate)
+
+app.get('/api/transfers', async (c) => {
+  const rows = await c.env.DB.prepare(`
+    SELECT t.id, t.from_account_id, fa.name AS from_account, t.to_account_id, ta.name AS to_account,
+      t.amount_minor, t.note, t.occurred_at, t.created_at
+    FROM account_transfers t
+    INNER JOIN accounts fa ON fa.id = t.from_account_id AND fa.user_id = t.user_id
+    INNER JOIN accounts ta ON ta.id = t.to_account_id AND ta.user_id = t.user_id
+    WHERE t.user_id = ? AND t.deleted_at IS NULL
+    ORDER BY t.occurred_at DESC, t.created_at DESC LIMIT 200
+  `).bind(c.get('userId')).all<{
+    id: string; from_account_id: string; from_account: string; to_account_id: string; to_account: string;
+    amount_minor: number; note: string; occurred_at: string; created_at: string
+  }>()
+  return c.json({ transfers: (rows.results || []).map((row) => ({
+    id: row.id, fromAccountId: row.from_account_id, fromAccount: row.from_account,
+    toAccountId: row.to_account_id, toAccount: row.to_account, amountMinor: row.amount_minor,
+    note: row.note, occurredAt: row.occurred_at, createdAt: row.created_at,
+  })) })
+})
+
+app.post('/api/transfers', async (c) => {
+  const body = await c.req.json<{ fromAccountId?: string; toAccountId?: string; amountMinor?: number; note?: string; occurredAt?: string }>()
+    .catch(() => ({} as { fromAccountId?: string; toAccountId?: string; amountMinor?: number; note?: string; occurredAt?: string }))
+  const userId = c.get('userId')
+  const fromAccountId = typeof body.fromAccountId === 'string' ? body.fromAccountId : ''
+  const toAccountId = typeof body.toAccountId === 'string' ? body.toAccountId : ''
+  const amountMinor = body.amountMinor
+  const note = typeof body.note === 'string' ? body.note.trim() : ''
+  const occurredAt = typeof body.occurredAt === 'string' && body.occurredAt ? body.occurredAt : new Date().toISOString()
+  if (!fromAccountId || !toAccountId) return jsonError(c, 400, 'INVALID_ACCOUNT', '请选择转出账户和转入账户')
+  if (fromAccountId === toAccountId) return jsonError(c, 400, 'SAME_ACCOUNT', '转出账户和转入账户不能相同')
+  if (!Number.isSafeInteger(amountMinor) || !amountMinor || amountMinor < 1 || amountMinor > 1_000_000_000_000) return jsonError(c, 400, 'INVALID_AMOUNT', '转账金额必须为有效的正整数分')
+  if (note.length > 200) return jsonError(c, 400, 'INVALID_NOTE', '转账备注不能超过 200 个字符')
+  if (!Number.isFinite(Date.parse(occurredAt))) return jsonError(c, 400, 'INVALID_DATE', '转账时间不正确')
+  const [fromAccount, toAccount] = await Promise.all([
+    c.env.DB.prepare('SELECT id FROM accounts WHERE id = ? AND user_id = ? AND is_archived = 0').bind(fromAccountId, userId).first<{ id: string }>(),
+    c.env.DB.prepare('SELECT id FROM accounts WHERE id = ? AND user_id = ? AND is_archived = 0').bind(toAccountId, userId).first<{ id: string }>(),
+  ])
+  if (!fromAccount || !toAccount) return jsonError(c, 400, 'ACCOUNT_NOT_FOUND', '转账账户不存在或已归档')
+  const id = crypto.randomUUID()
+  const result = await c.env.DB.prepare(`
+    INSERT INTO account_transfers (id, user_id, from_account_id, to_account_id, amount_minor, note, occurred_at)
+    SELECT ?, ?, ?, ?, ?, ?, ?
+    WHERE EXISTS (SELECT 1 FROM accounts target WHERE target.id = ? AND target.user_id = ? AND target.is_archived = 0)
+      AND (
+      SELECT a.opening_balance_minor
+        + COALESCE((SELECT SUM(CASE WHEN e.type = 'income' THEN e.amount_minor ELSE -e.amount_minor END) FROM ledger_entries e WHERE e.account_id = a.id AND e.user_id = a.user_id AND e.deleted_at IS NULL), 0)
+        + COALESCE((SELECT SUM(t.amount_minor) FROM account_transfers t WHERE t.to_account_id = a.id AND t.user_id = a.user_id AND t.deleted_at IS NULL), 0)
+        - COALESCE((SELECT SUM(t.amount_minor) FROM account_transfers t WHERE t.from_account_id = a.id AND t.user_id = a.user_id AND t.deleted_at IS NULL), 0)
+      FROM accounts a WHERE a.id = ? AND a.user_id = ? AND a.is_archived = 0
+    ) >= ?
+  `).bind(id, userId, fromAccountId, toAccountId, amountMinor, note, new Date(occurredAt).toISOString(), toAccountId, userId, fromAccountId, userId, amountMinor).run()
+  if (!result.meta.changes) return jsonError(c, 409, 'INSUFFICIENT_BALANCE', '转出账户余额不足，无法完成转账')
+  return c.json({ transfer: { id, fromAccountId, toAccountId, amountMinor, note, occurredAt: new Date(occurredAt).toISOString() } }, 201)
+})
+
+app.delete('/api/transfers/:id', async (c) => {
+  const result = await c.env.DB.prepare("UPDATE account_transfers SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ','now'), updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id = ? AND user_id = ? AND deleted_at IS NULL")
+    .bind(c.req.param('id'), c.get('userId')).run()
+  if (!result.meta.changes) return jsonError(c, 404, 'TRANSFER_NOT_FOUND', '转账记录不存在')
   return c.json({ ok: true })
 })
 
