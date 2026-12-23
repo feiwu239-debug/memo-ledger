@@ -1,7 +1,7 @@
 ﻿<script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
-import { Wallet, TrendingDown, TrendingUp, Plus, Search, CalendarDays, Sparkles, ArrowUpRight, Coffee, Car, ShoppingBag, Utensils, MoreHorizontal, Pencil, Trash2, LogOut } from 'lucide-vue-next'
+import { Wallet, TrendingDown, TrendingUp, Plus, Search, CalendarDays, Sparkles, ArrowUpRight, Coffee, Car, ShoppingBag, Utensils, MoreHorizontal, Pencil, Trash2, LogOut, Eye, EyeOff } from 'lucide-vue-next'
 
 type LedgerEntry = {
   id: string
@@ -55,6 +55,7 @@ const userEmail = ref('')
 const authMode = ref<'login' | 'register'>('register')
 const authEmail = ref('')
 const authPassword = ref('')
+const showAuthPassword = ref(false)
 const authError = ref('')
 const authLoading = ref(false)
 const isAuthenticated = ref(false)
@@ -472,7 +473,7 @@ onMounted(async () => {
       <h1>{{ authMode === 'register' ? '创建你的记账空间' : '欢迎回来' }}</h1>
       <p class="auth-subtitle">{{ authMode === 'register' ? '注册后即可在云端安全保存你的账单。' : '登录后继续管理你的收支记录。' }}</p>
       <label>邮箱地址<input v-model="authEmail" type="email" autocomplete="email" required placeholder="name@example.com" /></label>
-      <label>登录密码<input v-model="authPassword" type="password" :autocomplete="authMode === 'register' ? 'new-password' : 'current-password'" minlength="10" maxlength="128" required placeholder="至少 10 位字符" /></label>
+      <label>登录密码<div class="password-input-wrap"><input v-model="authPassword" :type="showAuthPassword ? 'text' : 'password'" :autocomplete="authMode === 'register' ? 'new-password' : 'current-password'" minlength="10" maxlength="128" required placeholder="至少 10 位字符" /><button class="password-visibility-btn" type="button" :aria-label="showAuthPassword ? '隐藏密码' : '显示密码'" :title="showAuthPassword ? '隐藏密码' : '显示密码'" @click="showAuthPassword = !showAuthPassword"><EyeOff v-if="showAuthPassword" :size="18" /><Eye v-else :size="18" /></button></div></label>
       <p v-if="authError" class="form-error">{{ authError }}</p>
       <button class="primary-btn auth-submit" type="submit" :disabled="authLoading">{{ authLoading ? '请稍候…' : authMode === 'register' ? '创建账户' : '登录' }}</button>
       <p class="auth-switch">{{ authMode === 'register' ? '已经有账户？' : '还没有账户？' }}<button type="button" @click="authMode = authMode === 'register' ? 'login' : 'register'; authError = ''">{{ authMode === 'register' ? '直接登录' : '立即注册' }}</button></p>
